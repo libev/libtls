@@ -24,7 +24,7 @@ use libev::requests::sockactions::SocketAction;
 use libev_tls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libev_tls::handle::SecurityHandler;
 use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use std::error::Error;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
@@ -119,11 +119,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         // The handler goes first, so it sees the channel before your listener does
         // Every channel needs its own session, so both are added with a provider
         // The certificate is checked against this name, and the server gets it with SNI
+        // A new connection fails only if the config is invalid, so it fails on the first connect already
         .add_event_listener_provider(move || {
-            SecurityHandler::connect(
-                Arc::clone(&config),
-                ServerName::try_from("localhost").unwrap(),
-            )
+            let host = ServerName::try_from("localhost").unwrap();
+            let engine = ClientConnection::new(Arc::clone(&config), host).expect("invalid config");
+            SecurityHandler::new(engine)
         })
         .add_event_listener_provider(move || EchoClientExample {
             ready: ready.clone(),

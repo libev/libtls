@@ -17,8 +17,8 @@
 //! A series of tools for libev to assist in SSL & TLS layer.
 //!
 //! Use [`SecurityHandler`] to encrypt the channels of a libev [`SocketManager`](libev::SocketManager) with TLS 1.2
-//! or 1.3, on the client or the server side. The handler takes a [`ClientConfig`](rustls::ClientConfig) or a
-//! [`ServerConfig`](rustls::ServerConfig) built with rustls. On the client side
+//! or 1.3, on the client or the server side. The handler drives a [`ClientConnection`](rustls::ClientConnection) or a
+//! [`ServerConnection`](rustls::ServerConnection) built with rustls, one for every channel. On the client side
 //! [`ConfigVerifierExt`](rustls_platform_verifier::ConfigVerifierExt) verifies the server with the roots of the
 //! operating system:
 //!
@@ -26,8 +26,8 @@
 //! use libev::DefaultSocketManagerBuilder;
 //! use libev_tls::handle::SecurityHandler;
 //! use libev_tls::rustls_platform_verifier::ConfigVerifierExt;
-//! use rustls::ClientConfig;
 //! use rustls::pki_types::ServerName;
+//! use rustls::{ClientConfig, ClientConnection};
 //! use std::sync::Arc;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -35,7 +35,7 @@
 //! let manager = DefaultSocketManagerBuilder::new()
 //!     .add_event_listener_provider(move || {
 //!         let host = ServerName::try_from("example.com").unwrap();
-//!         SecurityHandler::connect(Arc::clone(&config), host)
+//!         SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
 //!     })
 //!     .build()?;
 //! manager.connect("example.com:443")?;
