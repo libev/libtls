@@ -1,0 +1,193 @@
+/*
+ * Copyright 2026 Ada Morgan, John Regan and the libev-tls contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use crate::handle::SecurityHandler;
+use bytes::BytesMut;
+use libev::entities::channel::middleman::BufferedChannel;
+use libev::hooks::{EventListener, ListenerAdapter};
+use rustls::ContentType;
+use std::io;
+
+/// Handler that accepts TLS and plaintext connections on the same port.
+///
+/// The first byte of a connection decides it: a TLS handshake goes to the specified [`SecurityHandler`], and
+/// everything else goes to the next listeners unchanged. A plaintext protocol that starts with `0x16` is taken for TLS.
+///
+/// The next listeners get [`on_ready`](ListenerAdapter::on_ready) once the first byte arrives, or once the handshake
+/// is complete for TLS, with a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it.
+#[derive(Debug)]
+pub struct SecurityLookupHandler {
+    handler: SecurityHandler,
+    secure: Option<bool>,
+}
+
+impl SecurityLookupHandler {
+    /// Creates a new lookup handler for the specified handler.
+    pub fn new(handler: SecurityHandler) -> Self {
+        Self {
+            handler,
+            secure: None,
+        }
+    }
+}
+
+impl EventListener<BytesMut, BytesMut> for SecurityLookupHandler {}
+
+impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
+    async fn on_ready(
+        &mut self,
+        _channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn on_message_received(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        message: BytesMut,
+    ) -> io::Result<()> {
+        let secure = match self.secure {
+            Some(secure) => secure,
+            None => {
+                let Some(&first) = message.first() else {
+                    return Ok(());
+                };
+                let secure = first == u8::from(ContentType::Handshake);
+                self.secure = Some(secure);
+                if secure {
+                    self.handler.on_ready(channel).await?;
+                } else {
+                    channel.on_ready();
+                }
+                secure
+            }
+        };
+        if secure {
+            return self.handler.on_message_received(channel, message).await;
+        }
+        channel.on_message_received(message);
+        Ok(())
+    }
+
+    async fn on_channel_disconnect(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        if self.secure == Some(true) {
+            return self.handler.on_channel_disconnect(channel).await;
+        }
+        channel.on_channel_disconnect();
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        message: BytesMut,
+    ) -> io::Result<()> {
+        if self.secure == Some(true) {
+            return self.handler.write(channel, message).await;
+        }
+        channel.write(message)
+    }
+
+    async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
+        if self.secure == Some(true) {
+            return self.handler.close(channel).await;
+        }
+        channel.close();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handle::security_handler::tests::{
+        TIMEOUT, TestHandler, accept_config, issuer, socket_connect_manager,
+    };
+    use libev::{DefaultSocketManagerBuilder, SocketManager};
+    use rcgen::{CertifiedIssuer, KeyPair};
+    use rustls::ServerConnection;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::Arc;
+    use std::sync::mpsc::{self, Sender};
+
+    fn socket_lookup_manager(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        callback: Sender<String>,
+    ) -> (SocketManager, SocketAddr) {
+        let config = accept_config(issuer);
+        let manager = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                SecurityLookupHandler::new(SecurityHandler::new(engine))
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: callback.clone(),
+                payload: Vec::new(),
+                received: Vec::new(),
+            })
+            .build()
+            .unwrap();
+        let address = manager.bind("127.0.0.1:0").unwrap();
+        (manager, address)
+    }
+
+    fn echo_plaintext(address: SocketAddr, payload: &[u8]) -> Vec<u8> {
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        stream.write_all(payload).unwrap();
+        let mut received = vec![0; payload.len()];
+        stream.read_exact(&mut received).unwrap();
+        received
+    }
+
+    #[test]
+    fn secure() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) = socket_lookup_manager(&issuer, sender);
+        let (sender, client_events) = mpsc::channel();
+        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        client.connect(address).unwrap();
+
+        assert!(
+            client_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+    }
+
+    #[test]
+    fn plaintext() {
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) = socket_lookup_manager(&issuer(), sender);
+
+        assert_eq!(echo_plaintext(address, b"plain"), b"plain");
+        assert_eq!(echo_plaintext(address, b"a"), b"a");
+        assert!(server_events.try_recv().is_err());
+    }
+}
