@@ -1,0 +1,479 @@
+/*
+ * Copyright 2026 Ada Morgan, John Regan and the libev-tls contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+use crate::events::{
+    SecurityInactiveEvent, SecurityInvalidEvent, SecurityReadyEvent, SecurityShutdownEvent,
+};
+use bytes::{BufMut, BytesMut};
+use libev::entities::channel::middleman::BufferedChannel;
+use libev::hooks::{EventListener, ListenerAdapter};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection};
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Handler that encrypts a channel with TLS 1.2 or 1.3.
+///
+/// Add it with [`add_event_listener_provider`](libev::DefaultSocketManagerBuilder::add_event_listener_provider)
+/// before the listeners of the application, so it sits next to the socket and every channel gets its own session. The
+/// next listeners get [`on_ready`](libev::hooks::ListenerAdapter::on_ready) once the handshake is complete, with a
+/// [`SecurityReadyEvent`] right before it, and then read and write plaintext. If the handshake fails they get a
+/// [`SecurityInvalidEvent`] instead.
+///
+/// When a next listener closes the channel, a `close_notify` alert is sent before it. A `close_notify` alert from the
+/// remote side fires a [`SecurityInactiveEvent`] and closes the channel, and a disconnect without it fires a
+/// [`SecurityShutdownEvent`].
+#[derive(Debug)]
+pub struct SecurityHandler {
+    engine: Result<Connection, rustls::Error>,
+    handshake_timeout: Duration,
+    ready: Arc<AtomicBool>,
+    expired: Arc<AtomicBool>,
+}
+
+impl SecurityHandler {
+    /// Creates a handler for the client side, which verifies that the server is `host`.
+    pub fn connect(config: Arc<ClientConfig>, host: ServerName<'static>) -> Self {
+        Self::new(ClientConnection::new(config, host).map(Connection::from))
+    }
+
+    /// Creates a handler for the server side.
+    pub fn accept(config: Arc<ServerConfig>) -> Self {
+        Self::new(ServerConnection::new(config).map(Connection::from))
+    }
+
+    fn new(engine: Result<Connection, rustls::Error>) -> Self {
+        Self {
+            engine,
+            handshake_timeout: DEFAULT_TIMEOUT,
+            ready: Arc::default(),
+            expired: Arc::default(),
+        }
+    }
+
+    /// Sets the timeout of the handshake, after which the channel is closed. `0` disables it.
+    ///
+    /// Default: `10` seconds
+    pub fn set_handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// This value is the timeout of the handshake.
+    ///
+    /// Can be set using [`set_handshake_timeout`](Self::set_handshake_timeout).
+    pub fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
+    }
+
+    fn fail(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        error: rustls::Error,
+    ) -> io::Result<()> {
+        if let Ok(engine) = &mut self.engine {
+            flush(engine, channel).ok();
+        }
+        self.engine = Err(error.clone());
+        if self.ready.load(Ordering::Acquire) {
+            return Err(invalid(error));
+        }
+        channel.on_generic_event(Box::new(SecurityInvalidEvent::new(invalid(error))));
+        channel.close();
+        Ok(())
+    }
+}
+
+impl EventListener<BytesMut, BytesMut> for SecurityHandler {}
+
+impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
+    async fn on_ready(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        let engine = self
+            .engine
+            .as_mut()
+            .map_err(|error| invalid(error.clone()))?;
+        if !self.handshake_timeout.is_zero() {
+            let (ready, expired) = (Arc::clone(&self.ready), Arc::clone(&self.expired));
+            let thread_channel = channel.thread_channel().clone();
+            let timer = move || {
+                if !ready.load(Ordering::Acquire) {
+                    expired.store(true, Ordering::Release);
+                    thread_channel.close().ok();
+                }
+            };
+            channel
+                .socket_manager()
+                .worker_pool()
+                .provide()
+                .schedule(self.handshake_timeout, timer)?;
+        }
+        flush(engine, channel)
+    }
+
+    async fn on_message_received(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        message: BytesMut,
+    ) -> io::Result<()> {
+        let mut data = &message[..];
+        let mut text = BytesMut::new();
+        let mut closed = false;
+        while !data.is_empty() {
+            let engine = self
+                .engine
+                .as_mut()
+                .map_err(|error| invalid(error.clone()))?;
+            if engine.read_tls(&mut data)? == 0 {
+                break;
+            }
+            let state = match engine.process_new_packets() {
+                Ok(state) => state,
+                Err(error) => return self.fail(channel, error),
+            };
+            let start = text.len();
+            text.resize(start + state.plaintext_bytes_to_read(), 0);
+            engine.reader().read_exact(&mut text[start..])?;
+            closed |= state.peer_has_closed();
+        }
+        let engine = self
+            .engine
+            .as_mut()
+            .map_err(|error| invalid(error.clone()))?;
+        flush(engine, channel)?;
+        if !engine.is_handshaking() && !self.ready.swap(true, Ordering::AcqRel) {
+            channel.on_generic_event(Box::new(SecurityReadyEvent));
+            channel.on_ready();
+        }
+        if !text.is_empty() {
+            channel.on_message_received(text);
+        }
+        if closed {
+            channel.on_generic_event(Box::new(SecurityInactiveEvent));
+            self.close(channel).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_channel_disconnect(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        if let Ok(engine) = &mut self.engine {
+            if !self.ready.load(Ordering::Acquire) {
+                let error = if self.expired.load(Ordering::Acquire) {
+                    io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")
+                } else {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "disconnected during handshake",
+                    )
+                };
+                channel.on_generic_event(Box::new(SecurityInvalidEvent::new(error)));
+            } else if !engine
+                .process_new_packets()
+                .is_ok_and(|state| state.peer_has_closed())
+            {
+                let error = io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "disconnected without close_notify",
+                );
+                channel.on_generic_event(Box::new(SecurityShutdownEvent::new(error)));
+            }
+        }
+        channel.on_channel_disconnect();
+        Ok(())
+    }
+
+    async fn write(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        message: BytesMut,
+    ) -> io::Result<()> {
+        let engine = self
+            .engine
+            .as_mut()
+            .map_err(|error| invalid(error.clone()))?;
+        let mut data = &message[..];
+        while !data.is_empty() {
+            let length = engine.writer().write(data)?;
+            if length == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            data = &data[length..];
+            flush(engine, channel)?;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
+        if let Ok(engine) = &mut self.engine {
+            engine.send_close_notify();
+            flush(engine, channel).ok();
+        }
+        channel.close();
+        Ok(())
+    }
+}
+
+fn flush(
+    engine: &mut Connection,
+    channel: &mut BufferedChannel<BytesMut, BytesMut>,
+) -> io::Result<()> {
+    let mut buffer = BytesMut::new();
+    while engine.wants_write() {
+        engine.write_tls(&mut (&mut buffer).writer())?;
+    }
+    if !buffer.is_empty() {
+        channel.write(buffer)?;
+        channel.flush();
+    }
+    Ok(())
+}
+
+fn invalid(error: rustls::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libev::events::GenericEvent;
+    use libev::{DefaultSocketManagerBuilder, SocketManager};
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::RootCertStore;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::mpsc::{self, Sender};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct TestHandler {
+        callback: Sender<String>,
+        payload: Vec<u8>,
+        received: Vec<u8>,
+    }
+
+    impl EventListener<BytesMut, BytesMut> for TestHandler {
+        async fn on_generic_event(
+            &mut self,
+            _channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            event: Box<dyn GenericEvent>,
+        ) -> io::Result<()> {
+            self.callback.send(describe(event)).ok();
+            Ok(())
+        }
+    }
+
+    impl ListenerAdapter<BytesMut, BytesMut> for TestHandler {
+        async fn on_ready(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        ) -> io::Result<()> {
+            if !self.payload.is_empty() {
+                channel
+                    .send_message(BytesMut::from(&self.payload[..]))
+                    .await?;
+            }
+            Ok(())
+        }
+
+        async fn on_message_received(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            if self.payload.is_empty() {
+                return channel.send_message(message).await;
+            }
+            self.received.extend_from_slice(&message);
+            if self.received.len() >= self.payload.len() {
+                let result = if self.received == self.payload {
+                    "echo"
+                } else {
+                    "mismatch"
+                };
+                self.callback.send(result.to_owned()).ok();
+                channel.close();
+            }
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    fn describe(mut event: Box<dyn GenericEvent>) -> String {
+        if event.is::<SecurityReadyEvent>() {
+            return "ready".to_owned();
+        }
+        if event.is::<SecurityInactiveEvent>() {
+            return "inactive".to_owned();
+        }
+        if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
+            return format!("invalid {:?}", event.error().kind());
+        }
+        if let Some(event) = event.downcast_mut::<SecurityShutdownEvent>() {
+            return format!("shutdown {:?}", event.error().kind());
+        }
+        String::new()
+    }
+
+    fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+    }
+
+    fn server(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        handshake_timeout: Duration,
+        callback: Sender<String>,
+    ) -> (SocketManager, SocketAddr) {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&key, issuer)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], key)
+            .unwrap();
+        let config = Arc::new(config);
+        let manager = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                SecurityHandler::accept(Arc::clone(&config))
+                    .set_handshake_timeout(handshake_timeout)
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: callback.clone(),
+                payload: Vec::new(),
+                received: Vec::new(),
+            })
+            .build()
+            .unwrap();
+        let address = manager.bind("127.0.0.1:0").unwrap();
+        (manager, address)
+    }
+
+    fn client(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        payload: Vec<u8>,
+        callback: Sender<String>,
+    ) -> SocketManager {
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = Arc::new(config);
+        DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let host = ServerName::try_from("localhost").unwrap();
+                SecurityHandler::connect(Arc::clone(&config), host)
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: callback.clone(),
+                payload: payload.clone(),
+                received: Vec::new(),
+            })
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn echo() {
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) = server(&issuer, DEFAULT_TIMEOUT, sender);
+        let (sender, client_events) = mpsc::channel();
+        let client = client(&issuer, b"ping".to_vec(), sender);
+        client.connect(address).unwrap();
+
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
+    }
+
+    #[test]
+    fn echo_large() {
+        let issuer = issuer();
+        let (sender, _server_events) = mpsc::channel();
+        let (_server, address) = server(&issuer, DEFAULT_TIMEOUT, sender);
+        let payload = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
+        let (sender, client_events) = mpsc::channel();
+        let client = client(&issuer, payload, sender);
+        client.connect(address).unwrap();
+
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+    }
+
+    #[test]
+    fn unknown_issuer() {
+        let (sender, _server_events) = mpsc::channel();
+        let (_server, address) = server(&issuer(), DEFAULT_TIMEOUT, sender);
+        let (sender, client_events) = mpsc::channel();
+        let client = client(&issuer(), b"ping".to_vec(), sender);
+        client.connect(address).unwrap();
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "invalid InvalidData"
+        );
+    }
+
+    #[test]
+    fn handshake_timeout() {
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) = server(&issuer(), Duration::from_millis(100), sender);
+        let _stream = TcpStream::connect(address).unwrap();
+
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "invalid TimedOut"
+        );
+    }
+
+    #[test]
+    fn set_handshake_timeout() {
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let host = ServerName::try_from("localhost").unwrap();
+        let handler = SecurityHandler::connect(Arc::new(config), host);
+        assert_eq!(handler.handshake_timeout(), DEFAULT_TIMEOUT);
+        assert_eq!(
+            handler
+                .set_handshake_timeout(Duration::ZERO)
+                .handshake_timeout(),
+            Duration::ZERO
+        );
+    }
+}
