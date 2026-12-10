@@ -17,8 +17,6 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-latest
-            target: x86_64-unknown-freebsd
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: macos-latest
@@ -95,13 +93,18 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build and test
+      - name: Run clippy and tests
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: "15.1"
           copyback: false
+          usesh: true
           prepare: |
             fetch -o /tmp/rustup-init https://static.rust-lang.org/rustup/dist/x86_64-unknown-freebsd/rustup-init
             chmod +x /tmp/rustup-init
-            /tmp/rustup-init -y --profile minimal
-          run: $HOME/.cargo/bin/cargo test
+            /tmp/rustup-init -y --profile minimal --component clippy
+          run: |
+            set -e
+            $HOME/.cargo/bin/cargo clippy --all-targets -- -D warnings
+            $HOME/.cargo/bin/cargo clippy --lib -- -D missing_docs
+            $HOME/.cargo/bin/cargo test
