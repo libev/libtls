@@ -15,3 +15,13 @@
  */
 
 //! A series of tools for libev to assist in SSL & TLS layer.
+//!
+//! Use [`SecurityHandler`] to encrypt the channels of a libev [`SocketManager`](libev::SocketManager) with TLS 1.2
+//! or 1.3, on the client or the server side.
+//!
+//! [`SecurityHandler`]: handle::SecurityHandler
+
+/// The events that the handler fires to the next listeners of the channel.
+pub mod events;
+/// The handler that encrypts a channel.
+pub mod handle;
