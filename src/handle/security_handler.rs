@@ -161,7 +161,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
             .map_err(|error| invalid(error.clone()))?;
         flush(engine, channel)?;
         if !engine.is_handshaking() && !self.ready.swap(true, Ordering::AcqRel) {
-            channel.on_generic_event(Box::new(SecurityReadyEvent));
+            channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
             channel.on_ready();
         }
         if !text.is_empty() {
@@ -279,7 +279,7 @@ mod tests {
             _channel: &mut BufferedChannel<BytesMut, BytesMut>,
             event: Box<dyn GenericEvent>,
         ) -> io::Result<()> {
-            self.callback.send(describe(event)).ok();
+            self.callback.send(label(event)).ok();
             Ok(())
         }
     }
@@ -327,20 +327,25 @@ mod tests {
         }
     }
 
-    fn describe(mut event: Box<dyn GenericEvent>) -> String {
-        if event.is::<SecurityReadyEvent>() {
-            return "ready".to_owned();
+    fn label(mut event: Box<dyn GenericEvent>) -> String {
+        if let Some(event) = event.downcast_mut::<SecurityReadyEvent>() {
+            format!(
+                "ready {:?} {:?} {:?} {:?} {}",
+                event.protocol(),
+                event.handshake_type(),
+                event.encrypt_group().map(|group| group.name()),
+                event.host(),
+                event.peer_certificates().len()
+            )
+        } else if event.is::<SecurityInactiveEvent>() {
+            "inactive".to_owned()
+        } else if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
+            format!("invalid {:?}", event.error().kind())
+        } else if let Some(event) = event.downcast_mut::<SecurityShutdownEvent>() {
+            format!("shutdown {:?}", event.error().kind())
+        } else {
+            String::new()
         }
-        if event.is::<SecurityInactiveEvent>() {
-            return "inactive".to_owned();
-        }
-        if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
-            return format!("invalid {:?}", event.error().kind());
-        }
-        if let Some(event) = event.downcast_mut::<SecurityShutdownEvent>() {
-            return format!("shutdown {:?}", event.error().kind());
-        }
-        String::new()
     }
 
     fn issuer() -> CertifiedIssuer<'static, KeyPair> {
@@ -349,7 +354,7 @@ mod tests {
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
     }
 
-    fn server(
+    fn socket_accept_manager(
         issuer: &CertifiedIssuer<'static, KeyPair>,
         handshake_timeout: Duration,
         callback: Sender<String>,
@@ -381,7 +386,7 @@ mod tests {
         (manager, address)
     }
 
-    fn client(
+    fn socket_connect_manager(
         issuer: &CertifiedIssuer<'static, KeyPair>,
         payload: Vec<u8>,
         callback: Sender<String>,
@@ -410,14 +415,20 @@ mod tests {
     fn echo() {
         let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = server(&issuer, DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(&issuer, DEFAULT_TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
-        let client = client(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
-        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready TLSv1_3 Full Some(X25519MLKEM768) None 1"
+        );
         assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
-        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert_eq!(
+            server_events.recv_timeout(TIMEOUT).unwrap(),
+            "ready TLSv1_3 Full Some(X25519MLKEM768) Some(\"localhost\") 0"
+        );
         assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
     }
 
@@ -425,22 +436,27 @@ mod tests {
     fn echo_large() {
         let issuer = issuer();
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = server(&issuer, DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(&issuer, DEFAULT_TIMEOUT, sender);
         let payload = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
-        let client = client(&issuer, payload, sender);
+        let client = socket_connect_manager(&issuer, payload, sender);
         client.connect(address).unwrap();
 
-        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "ready");
+        assert!(
+            client_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
         assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
     }
 
     #[test]
     fn unknown_issuer() {
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = server(&issuer(), DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(&issuer(), DEFAULT_TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
-        let client = client(&issuer(), b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer(), b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
         assert_eq!(
@@ -452,7 +468,8 @@ mod tests {
     #[test]
     fn handshake_timeout() {
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = server(&issuer(), Duration::from_millis(100), sender);
+        let (_server, address) =
+            socket_accept_manager(&issuer(), Duration::from_millis(100), sender);
         let _stream = TcpStream::connect(address).unwrap();
 
         assert_eq!(
