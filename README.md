@@ -8,8 +8,8 @@ A series of tools for [libev](https://github.com/libev/libev) to assist in SSL &
 The core concepts of libtls have been developed to make encrypted connections easy, on both sides of the connection:
 
 1. Interaction  
-    Providing `SecurityHandler` to encrypt every channel with TLS 1.2 or 1.3, as a client with
-    `SecurityHandler::connect` or as a server with `SecurityHandler::accept`.
+    Providing `SecurityHandler` to encrypt every channel with TLS 1.2 or 1.3, as a client with a `ClientConnection`
+    or as a server with a `ServerConnection` of rustls.
 2. Event System  
     Providing a `SecurityReadyEvent` with the parameters of the session once the handshake is complete, and a
     `SecurityInvalidEvent` if it fails, to know the result of the handshake without much hassle.
@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let manager = DefaultSocketManagerBuilder::new()
         .add_event_listener_provider(move || {
             let host = ServerName::try_from("example.com").unwrap();
-            SecurityHandler::connect(Arc::clone(&config), host)
+            SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
         })
         .add_event_listener_provider(|| HttpClient) // gets on_ready once the handshake is complete
         .build()?;
@@ -71,7 +71,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let manager = DefaultSocketManagerBuilder::new()
         .add_event_listener_provider(move || {
-            SecurityHandler::accept(Arc::clone(&config)).set_handshake_timeout(Duration::from_secs(5))
+            let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+            SecurityHandler::new(engine).set_handshake_timeout(Duration::from_secs(5))
         })
         .add_event_listener_provider(|| HttpServer)
         .build()?;
@@ -80,7 +81,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-Every channel needs its own session, so the handler is added with `add_event_listener_provider`.
+Every channel needs its own session, so the handler is added with `add_event_listener_provider`, which creates a new
+connection for each channel. Creating it fails only if the config is invalid, so it fails on the first channel already.
 
 ### Using Events
 

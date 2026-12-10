@@ -20,8 +20,7 @@ use crate::events::{
 use bytes::{BufMut, BytesMut};
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::hooks::{EventListener, ListenerAdapter};
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection};
+use rustls::Connection;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +32,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// Add it with [`add_event_listener_provider`](libev::DefaultSocketManagerBuilder::add_event_listener_provider)
 /// before the listeners of the application, so it sits next to the socket and every channel gets its own session. The
-/// next listeners get [`on_ready`](libev::hooks::ListenerAdapter::on_ready) once the handshake is complete, with a
+/// next listeners get [`on_ready`](ListenerAdapter::on_ready) once the handshake is complete, with a
 /// [`SecurityReadyEvent`] right before it, and then read and write plaintext. If the handshake fails they get a
 /// [`SecurityInvalidEvent`] instead.
 ///
@@ -49,19 +48,13 @@ pub struct SecurityHandler {
 }
 
 impl SecurityHandler {
-    /// Creates a handler for the client side, which verifies that the server is `host`.
-    pub fn connect(config: Arc<ClientConfig>, host: ServerName<'static>) -> Self {
-        Self::new(ClientConnection::new(config, host).map(Connection::from))
-    }
-
-    /// Creates a handler for the server side.
-    pub fn accept(config: Arc<ServerConfig>) -> Self {
-        Self::new(ServerConnection::new(config).map(Connection::from))
-    }
-
-    fn new(engine: Result<Connection, rustls::Error>) -> Self {
+    /// Creates a new handler for the specified engine.
+    ///
+    /// The engine is a [`ClientConnection`](rustls::ClientConnection) or a
+    /// [`ServerConnection`](rustls::ServerConnection), which decides the side of the session.
+    pub fn new(engine: impl Into<Connection>) -> Self {
         Self {
-            engine,
+            engine: Ok(engine.into()),
             handshake_timeout: DEFAULT_TIMEOUT,
             ready: Arc::default(),
             expired: Arc::default(),
@@ -260,8 +253,8 @@ mod tests {
     use libev::events::GenericEvent;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
-    use rustls::RootCertStore;
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
     use std::net::{SocketAddr, TcpStream};
     use std::sync::mpsc::{self, Sender};
 
@@ -372,8 +365,8 @@ mod tests {
         let config = Arc::new(config);
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
-                SecurityHandler::accept(Arc::clone(&config))
-                    .set_handshake_timeout(handshake_timeout)
+                let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                SecurityHandler::new(engine).set_handshake_timeout(handshake_timeout)
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),
@@ -400,7 +393,7 @@ mod tests {
         DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let host = ServerName::try_from("localhost").unwrap();
-                SecurityHandler::connect(Arc::clone(&config), host)
+                SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),
@@ -484,7 +477,7 @@ mod tests {
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         let host = ServerName::try_from("localhost").unwrap();
-        let handler = SecurityHandler::connect(Arc::new(config), host);
+        let handler = SecurityHandler::new(ClientConnection::new(Arc::new(config), host).unwrap());
         assert_eq!(handler.handshake_timeout(), DEFAULT_TIMEOUT);
         assert_eq!(
             handler

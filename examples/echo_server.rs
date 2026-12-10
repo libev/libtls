@@ -21,8 +21,8 @@ use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use libev_tls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libev_tls::handle::SecurityHandler;
-use rustls::ServerConfig;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,14 +103,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_single_cert(chain, key)?;
     config.alpn_protocols = vec![b"echo".to_vec()];
     let config = Arc::new(config);
-
     let manager = DefaultSocketManagerBuilder::new()
         // The handler goes first, so it sees the channel before your listener does
         // Every channel needs its own session, so the handler is added with a provider
+        // A new connection fails only if the config is invalid, so it fails on the first client already
         // A client that does not finish the handshake within 5 seconds is disconnected
         .add_event_listener_provider(move || {
-            SecurityHandler::accept(Arc::clone(&config))
-                .set_handshake_timeout(Duration::from_secs(5))
+            let engine = ServerConnection::new(Arc::clone(&config)).expect("invalid config");
+            SecurityHandler::new(engine).set_handshake_timeout(Duration::from_secs(5))
         })
         .add_event_listener_provider(|| EchoServerExample)
         .build()?;
