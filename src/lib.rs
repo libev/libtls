@@ -17,7 +17,31 @@
 //! A series of tools for libev to assist in SSL & TLS layer.
 //!
 //! Use [`SecurityHandler`] to encrypt the channels of a libev [`SocketManager`](libev::SocketManager) with TLS 1.2
-//! or 1.3, on the client or the server side.
+//! or 1.3, on the client or the server side. The handler takes a [`ClientConfig`](rustls::ClientConfig) or a
+//! [`ServerConfig`](rustls::ServerConfig) built with rustls. On the client side
+//! [`ConfigVerifierExt`](rustls_platform_verifier::ConfigVerifierExt) verifies the server with the roots of the
+//! operating system:
+//!
+//! ```no_run
+//! use libev::DefaultSocketManagerBuilder;
+//! use libev_tls::handle::SecurityHandler;
+//! use libev_tls::rustls_platform_verifier::ConfigVerifierExt;
+//! use rustls::ClientConfig;
+//! use rustls::pki_types::ServerName;
+//! use std::sync::Arc;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let config = Arc::new(ClientConfig::with_platform_verifier()?);
+//! let manager = DefaultSocketManagerBuilder::new()
+//!     .add_event_listener_provider(move || {
+//!         let host = ServerName::try_from("example.com").unwrap();
+//!         SecurityHandler::connect(Arc::clone(&config), host)
+//!     })
+//!     .build()?;
+//! manager.connect("example.com:443")?;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! [`SecurityHandler`]: handle::SecurityHandler
 
@@ -25,3 +49,5 @@
 pub mod events;
 /// The handler that encrypts a channel.
 pub mod handle;
+
+pub use rustls_platform_verifier;
