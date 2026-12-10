@@ -248,7 +248,7 @@ fn invalid(error: rustls::Error) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use libev::events::GenericEvent;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
@@ -258,12 +258,12 @@ mod tests {
     use std::net::{SocketAddr, TcpStream};
     use std::sync::mpsc::{self, Sender};
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    struct TestHandler {
-        callback: Sender<String>,
-        payload: Vec<u8>,
-        received: Vec<u8>,
+    pub(crate) struct TestHandler {
+        pub(crate) callback: Sender<String>,
+        pub(crate) payload: Vec<u8>,
+        pub(crate) received: Vec<u8>,
     }
 
     impl EventListener<BytesMut, BytesMut> for TestHandler {
@@ -341,17 +341,13 @@ mod tests {
         }
     }
 
-    fn issuer() -> CertifiedIssuer<'static, KeyPair> {
+    pub(crate) fn issuer() -> CertifiedIssuer<'static, KeyPair> {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
     }
 
-    fn socket_accept_manager(
-        issuer: &CertifiedIssuer<'static, KeyPair>,
-        handshake_timeout: Duration,
-        callback: Sender<String>,
-    ) -> (SocketManager, SocketAddr) {
+    pub(crate) fn accept_config(issuer: &CertifiedIssuer<'static, KeyPair>) -> Arc<ServerConfig> {
         let key = KeyPair::generate().unwrap();
         let certificate = CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()
@@ -362,7 +358,15 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate.der().clone()], key)
             .unwrap();
-        let config = Arc::new(config);
+        Arc::new(config)
+    }
+
+    fn socket_accept_manager(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        handshake_timeout: Duration,
+        callback: Sender<String>,
+    ) -> (SocketManager, SocketAddr) {
+        let config = accept_config(issuer);
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
@@ -379,7 +383,7 @@ mod tests {
         (manager, address)
     }
 
-    fn socket_connect_manager(
+    pub(crate) fn socket_connect_manager(
         issuer: &CertifiedIssuer<'static, KeyPair>,
         payload: Vec<u8>,
         callback: Sender<String>,
