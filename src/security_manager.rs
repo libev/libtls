@@ -22,6 +22,7 @@ use std::time::Duration;
 pub struct SecurityManager {
     pub(crate) handshake_timeout: Duration,
     pub(crate) upgrade_enabled: bool,
+    pub(crate) secret_key: Option<(Vec<u8>, Option<Vec<u8>>, usize)>,
 }
 
 impl SecurityManager {
