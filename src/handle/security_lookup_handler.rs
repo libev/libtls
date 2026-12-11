@@ -141,6 +141,7 @@ mod tests {
                 callback: callback.clone(),
                 payload: Vec::new(),
                 received: Vec::new(),
+                ready: true,
             })
             .build()
             .unwrap();

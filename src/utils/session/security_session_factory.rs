@@ -94,13 +94,14 @@ impl Default for SecuritySessionFactory {
 mod tests {
     use super::*;
     use crate::handle::tests::{
-        TIMEOUT, accept_config, issuer, socket_accept_manager, socket_connect_manager,
+        TIMEOUT, accept_config, handshake_type, issuer, socket_accept_manager,
+        socket_connect_manager,
     };
     use libev::SocketManager;
     use rcgen::{CertifiedIssuer, KeyPair};
     use rustls::server::NoServerSessionStorage;
     use std::net::SocketAddr;
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc;
 
     fn socket_factory_manager(
         factory: &SecuritySessionFactory,
@@ -111,22 +112,6 @@ mod tests {
         config.session_storage = Arc::new(NoServerSessionStorage {});
         let (sender, _events) = mpsc::channel();
         socket_accept_manager(Arc::new(config), TIMEOUT, sender)
-    }
-
-    fn handshake_type(
-        client: &SocketManager,
-        address: SocketAddr,
-        events: &Receiver<String>,
-    ) -> String {
-        client.connect(address).unwrap();
-        let ready = loop {
-            let event = events.recv_timeout(TIMEOUT).unwrap();
-            if event.starts_with("ready") {
-                break event;
-            }
-        };
-        assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "echo");
-        ready.split(' ').nth(2).unwrap().to_owned()
     }
 
     #[test]
