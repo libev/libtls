@@ -14,15 +14,18 @@
  * limitations under the License.
  */
 
+use libev::utils::concurrent::ScheduledThreadPoolExecutor;
+use std::fmt;
 use std::time::Duration;
 
 /// Settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
 /// [`DefaultSecurityManagerBuilder`](crate::DefaultSecurityManagerBuilder).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecurityManager {
     pub(crate) handshake_timeout: Duration,
     pub(crate) upgrade_enabled: bool,
     pub(crate) secret_key: Option<(Vec<u8>, Option<Vec<u8>>, usize)>,
+    pub(crate) callback_pool: Option<ScheduledThreadPoolExecutor>,
 }
 
 impl SecurityManager {
@@ -35,5 +38,23 @@ impl SecurityManager {
     /// [`SecurityUpgradeEvent`](crate::events::SecurityUpgradeEvent).
     pub fn is_upgrade_enabled(&self) -> bool {
         self.upgrade_enabled
+    }
+
+    /// The [`ScheduledThreadPoolExecutor`] that runs the steps of the handshake, or `None` if they run on the thread of
+    /// the channel.
+    pub fn callback_pool(&self) -> Option<&ScheduledThreadPoolExecutor> {
+        self.callback_pool.as_ref()
+    }
+}
+
+impl fmt::Debug for SecurityManager {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SecurityManager")
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("upgrade_enabled", &self.upgrade_enabled)
+            .field("secret_key", &self.secret_key)
+            .field("callback_pool", &self.callback_pool.is_some())
+            .finish()
     }
 }
