@@ -24,6 +24,7 @@ use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use rustls::Connection;
 use std::io::{self, Read, Write};
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -45,12 +46,23 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// With [`set_upgrade_enabled`](Self::set_upgrade_enabled) the channel starts in plaintext, for protocols with
 /// STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away, and the handshake starts once
 /// one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the [`SecurityReadyEvent`] fires.
+///
+/// With 0-RTT the next listeners get [`on_ready`](ListenerAdapter::on_ready) before the handshake is complete, and the
+/// [`SecurityReadyEvent`] after it. A client with [`enable_early_data`](rustls::ClientConfig::enable_early_data) sends
+/// the first messages as early data and sends them again if the server rejects them. A server with
+/// [`max_early_data_size`](rustls::ServerConfig::max_early_data_size) passes the early data to the next listeners as
+/// messages, which the client might replay. Servers only accept early data without a
+/// [`ticketer`](rustls::ServerConfig::ticketer), so not together with
+/// [`SecuritySessionFactory`](crate::utils::SecuritySessionFactory).
 #[derive(Debug)]
 pub struct SecurityHandler {
     engine: Result<Connection, rustls::Error>,
     handshake_timeout: Duration,
     upgrade_enabled: bool,
     encrypted: bool,
+    early_ready: bool,
+    early_data: BytesMut,
+    early_length: usize,
     ready: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
 }
@@ -66,6 +78,9 @@ impl SecurityHandler {
             handshake_timeout: DEFAULT_TIMEOUT,
             upgrade_enabled: false,
             encrypted: false,
+            early_ready: false,
+            early_data: BytesMut::new(),
+            early_length: 0,
             ready: Arc::default(),
             expired: Arc::default(),
         }
@@ -125,7 +140,16 @@ impl SecurityHandler {
                 .provide()
                 .schedule(self.handshake_timeout, timer)?;
         }
-        flush(engine, channel)
+        flush(engine, channel)?;
+        let early = match engine {
+            Connection::Client(client) => client.early_data().is_some(),
+            Connection::Server(_) => false,
+        };
+        if early && !self.upgrade_enabled {
+            self.early_ready = true;
+            channel.on_ready();
+        }
+        Ok(())
     }
 
     fn error(
@@ -164,6 +188,13 @@ impl SecurityHandler {
                 Ok(state) => state,
                 Err(error) => return self.error(channel, error).map(|_| None),
             };
+            if let Connection::Server(server) = &mut *engine {
+                if let Some(mut early) = server.early_data() {
+                    let mut early_text = Vec::new();
+                    early.read_to_end(&mut early_text)?;
+                    text.extend_from_slice(&early_text);
+                }
+            }
             let start = text.len();
             text.resize(start + state.plaintext_bytes_to_read(), 0);
             engine.reader().read_exact(&mut text[start..])?;
@@ -177,16 +208,33 @@ impl SecurityHandler {
         Ok(Some((text, closed)))
     }
 
-    fn set_handshake_success(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) {
-        let Ok(engine) = &self.engine else {
-            return;
+    fn set_handshake_success(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        let Ok(engine) = &mut self.engine else {
+            return Ok(());
         };
-        if !engine.is_handshaking() && !self.ready.swap(true, Ordering::AcqRel) {
-            channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
+        if engine.is_handshaking() || self.ready.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
+        if !self.early_ready {
             if !self.upgrade_enabled {
                 channel.on_ready();
             }
+            return Ok(());
         }
+        let Connection::Client(client) = engine else {
+            return Ok(());
+        };
+        let start = if client.is_early_data_accepted() {
+            self.early_length
+        } else {
+            0
+        };
+        let data = mem::take(&mut self.early_data);
+        write_text(engine, channel, &data[start..])
     }
 }
 
@@ -228,8 +276,12 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         let Some((text, closed)) = self.unwrap(channel, &message)? else {
             return Ok(());
         };
-        self.set_handshake_success(channel);
+        self.set_handshake_success(channel)?;
         if !text.is_empty() {
+            if !self.ready.load(Ordering::Acquire) && !self.early_ready && !self.upgrade_enabled {
+                self.early_ready = true;
+                channel.on_ready();
+            }
             channel.on_message_received(text);
         }
         if closed {
@@ -281,16 +333,20 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
             .engine
             .as_mut()
             .map_err(|error| invalid(error.clone()))?;
-        let mut data = &message[..];
-        while !data.is_empty() {
-            let length = engine.writer().write(data)?;
-            if length == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+        if let (true, false, Connection::Client(client)) = (
+            self.early_ready,
+            self.ready.load(Ordering::Acquire),
+            &mut *engine,
+        ) {
+            if self.early_data.len() == self.early_length {
+                if let Some(mut early) = client.early_data() {
+                    self.early_length += early.write(&message)?;
+                }
             }
-            data = &data[length..];
-            flush(engine, channel)?;
+            self.early_data.extend_from_slice(&message);
+            return flush(engine, channel);
         }
-        Ok(())
+        write_text(engine, channel, &message)
     }
 
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
@@ -318,6 +374,22 @@ fn flush(
     Ok(())
 }
 
+fn write_text(
+    engine: &mut Connection,
+    channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    mut data: &[u8],
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let length = engine.writer().write(data)?;
+        if length == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        data = &data[length..];
+        flush(engine, channel)?;
+    }
+    Ok(())
+}
+
 fn invalid(error: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
@@ -331,7 +403,7 @@ pub(crate) mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
     use std::net::{SocketAddr, TcpStream};
-    use std::sync::mpsc::{self, Sender};
+    use std::sync::mpsc::{self, Receiver, Sender};
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -339,6 +411,7 @@ pub(crate) mod tests {
         pub(crate) callback: Sender<String>,
         pub(crate) payload: Vec<u8>,
         pub(crate) received: Vec<u8>,
+        pub(crate) ready: bool,
     }
 
     impl EventListener<BytesMut, BytesMut> for TestHandler {
@@ -347,7 +420,9 @@ pub(crate) mod tests {
             _channel: &mut BufferedChannel<BytesMut, BytesMut>,
             event: Box<dyn GenericEvent>,
         ) -> io::Result<()> {
-            self.callback.send(label(event)).ok();
+            let label = label(event);
+            self.ready |= label.starts_with("ready");
+            self.callback.send(label).ok();
             Ok(())
         }
     }
@@ -371,6 +446,9 @@ pub(crate) mod tests {
             message: BytesMut,
         ) -> io::Result<()> {
             if self.payload.is_empty() {
+                if !self.ready {
+                    self.callback.send("early".to_owned()).ok();
+                }
                 return channel.send_message(message).await;
             }
             self.received.extend_from_slice(&message);
@@ -450,6 +528,7 @@ pub(crate) mod tests {
                 callback: callback.clone(),
                 payload: Vec::new(),
                 received: Vec::new(),
+                ready: false,
             })
             .build()
             .unwrap();
@@ -477,9 +556,26 @@ pub(crate) mod tests {
                 callback: callback.clone(),
                 payload: payload.clone(),
                 received: Vec::new(),
+                ready: false,
             })
             .build()
             .unwrap()
+    }
+
+    pub(crate) fn handshake_type(
+        client: &SocketManager,
+        address: SocketAddr,
+        events: &Receiver<String>,
+    ) -> String {
+        client.connect(address).unwrap();
+        let ready = loop {
+            let event = events.recv_timeout(TIMEOUT).unwrap();
+            if event.starts_with("ready") {
+                break event;
+            }
+        };
+        assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        ready.split(' ').nth(2).unwrap().to_owned()
     }
 
     #[test]
@@ -522,6 +618,72 @@ pub(crate) mod tests {
                 .starts_with("ready")
         );
         assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+    }
+
+    #[test]
+    fn early_data() {
+        let issuer = issuer();
+        let early_config = || {
+            let mut config = Arc::unwrap_or_clone(accept_config(&issuer));
+            config.max_early_data_size = 1024;
+            Arc::new(config)
+        };
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) = socket_accept_manager(early_config(), DEFAULT_TIMEOUT, sender);
+        let (sender, rejected_events) = mpsc::channel();
+        let (_rejected, rejected_address) =
+            socket_accept_manager(early_config(), DEFAULT_TIMEOUT, sender);
+
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let mut config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.enable_early_data = true;
+        let config = Arc::new(config);
+        let (sender, client_events) = mpsc::channel();
+        let client = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let host = ServerName::try_from("localhost").unwrap();
+                SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: sender.clone(),
+                payload: b"ping".to_vec(),
+                received: Vec::new(),
+                ready: false,
+            })
+            .build()
+            .unwrap();
+
+        assert_eq!(handshake_type(&client, address, &client_events), "Full");
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
+
+        assert_eq!(handshake_type(&client, address, &client_events), "Resumed");
+        assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "early");
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+
+        assert_eq!(
+            handshake_type(&client, rejected_address, &client_events),
+            "Full"
+        );
+        assert!(
+            rejected_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
     }
 
     #[test]
