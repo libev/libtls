@@ -16,9 +16,11 @@
 
 use crate::events::{
     SecurityInactiveEvent, SecurityInvalidEvent, SecurityReadyEvent, SecurityShutdownEvent,
+    SecurityUpgradeEvent,
 };
 use bytes::{BufMut, BytesMut};
 use libev::entities::channel::middleman::BufferedChannel;
+use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use rustls::Connection;
 use std::io::{self, Read, Write};
@@ -39,10 +41,16 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// When a next listener closes the channel, a `close_notify` alert is sent before it. A `close_notify` alert from the
 /// remote side fires a [`SecurityInactiveEvent`] and closes the channel, and a disconnect without it fires a
 /// [`SecurityShutdownEvent`].
+///
+/// With [`set_upgrade_enabled`](Self::set_upgrade_enabled) the channel starts in plaintext, for protocols with
+/// STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away, and the handshake starts once
+/// one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the [`SecurityReadyEvent`] fires.
 #[derive(Debug)]
 pub struct SecurityHandler {
     engine: Result<Connection, rustls::Error>,
     handshake_timeout: Duration,
+    upgrade_enabled: bool,
+    encrypted: bool,
     ready: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
 }
@@ -56,6 +64,8 @@ impl SecurityHandler {
         Self {
             engine: Ok(engine.into()),
             handshake_timeout: DEFAULT_TIMEOUT,
+            upgrade_enabled: false,
+            encrypted: false,
             ready: Arc::default(),
             expired: Arc::default(),
         }
@@ -76,31 +86,26 @@ impl SecurityHandler {
         self.handshake_timeout
     }
 
-    fn fail(
-        &mut self,
-        channel: &mut BufferedChannel<BytesMut, BytesMut>,
-        error: rustls::Error,
-    ) -> io::Result<()> {
-        if let Ok(engine) = &mut self.engine {
-            flush(engine, channel).ok();
-        }
-        self.engine = Err(error.clone());
-        if self.ready.load(Ordering::Acquire) {
-            return Err(invalid(error));
-        }
-        channel.on_generic_event(Box::new(SecurityInvalidEvent::new(invalid(error))));
-        channel.close();
-        Ok(())
+    /// Sets whether the channel starts in plaintext, until a next listener sends a [`SecurityUpgradeEvent`].
+    ///
+    /// Default: `false`
+    pub fn set_upgrade_enabled(mut self, enable: bool) -> Self {
+        self.upgrade_enabled = enable;
+        self
     }
-}
 
-impl EventListener<BytesMut, BytesMut> for SecurityHandler {}
+    /// Whether the channel starts in plaintext, until a next listener sends a [`SecurityUpgradeEvent`].
+    ///
+    /// Can be set using [`set_upgrade_enabled`](Self::set_upgrade_enabled).
+    pub fn is_upgrade_enabled(&self) -> bool {
+        self.upgrade_enabled
+    }
 
-impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
-    async fn on_ready(
+    fn start_handshake(
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
     ) -> io::Result<()> {
+        self.encrypted = true;
         let engine = self
             .engine
             .as_mut()
@@ -123,12 +128,28 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         flush(engine, channel)
     }
 
-    async fn on_message_received(
+    fn error(
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
-        message: BytesMut,
+        error: rustls::Error,
     ) -> io::Result<()> {
-        let mut data = &message[..];
+        if let Ok(engine) = &mut self.engine {
+            flush(engine, channel).ok();
+        }
+        self.engine = Err(error.clone());
+        if self.ready.load(Ordering::Acquire) {
+            return Err(invalid(error));
+        }
+        channel.on_generic_event(Box::new(SecurityInvalidEvent::new(invalid(error))));
+        channel.close();
+        Ok(())
+    }
+
+    fn unwrap(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        mut data: &[u8],
+    ) -> io::Result<Option<(BytesMut, bool)>> {
         let mut text = BytesMut::new();
         let mut closed = false;
         while !data.is_empty() {
@@ -141,7 +162,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
             }
             let state = match engine.process_new_packets() {
                 Ok(state) => state,
-                Err(error) => return self.fail(channel, error),
+                Err(error) => return self.error(channel, error).map(|_| None),
             };
             let start = text.len();
             text.resize(start + state.plaintext_bytes_to_read(), 0);
@@ -153,10 +174,61 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
             .as_mut()
             .map_err(|error| invalid(error.clone()))?;
         flush(engine, channel)?;
+        Ok(Some((text, closed)))
+    }
+
+    fn set_handshake_success(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) {
+        let Ok(engine) = &self.engine else {
+            return;
+        };
         if !engine.is_handshaking() && !self.ready.swap(true, Ordering::AcqRel) {
             channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
-            channel.on_ready();
+            if !self.upgrade_enabled {
+                channel.on_ready();
+            }
         }
+    }
+}
+
+impl EventListener<BytesMut, BytesMut> for SecurityHandler {
+    async fn handle_event(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        event: Box<dyn GenericEvent>,
+    ) -> io::Result<()> {
+        if self.upgrade_enabled && !self.encrypted && event.is::<SecurityUpgradeEvent>() {
+            self.start_handshake(channel)
+        } else {
+            channel.send_event(event)
+        }
+    }
+}
+
+impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
+    async fn on_ready(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    ) -> io::Result<()> {
+        if self.upgrade_enabled {
+            channel.on_ready();
+            return Ok(());
+        }
+        self.start_handshake(channel)
+    }
+
+    async fn on_message_received(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        message: BytesMut,
+    ) -> io::Result<()> {
+        if !self.encrypted {
+            channel.on_message_received(message);
+            return Ok(());
+        }
+        let Some((text, closed)) = self.unwrap(channel, &message)? else {
+            return Ok(());
+        };
+        self.set_handshake_success(channel);
         if !text.is_empty() {
             channel.on_message_received(text);
         }
@@ -171,7 +243,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
     ) -> io::Result<()> {
-        if let Ok(engine) = &mut self.engine {
+        if let (true, Ok(engine)) = (self.encrypted, &mut self.engine) {
             if !self.ready.load(Ordering::Acquire) {
                 let error = if self.expired.load(Ordering::Acquire) {
                     io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")
@@ -202,6 +274,9 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
         message: BytesMut,
     ) -> io::Result<()> {
+        if !self.encrypted {
+            return channel.write(message);
+        }
         let engine = self
             .engine
             .as_mut()
@@ -219,7 +294,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
     }
 
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
-        if let Ok(engine) = &mut self.engine {
+        if let (true, Ok(engine)) = (self.encrypted, &mut self.engine) {
             engine.send_close_notify();
             flush(engine, channel).ok();
         }
@@ -489,5 +564,132 @@ pub(crate) mod tests {
                 .handshake_timeout(),
             Duration::ZERO
         );
+    }
+
+    struct UpgradeHandler {
+        callback: Sender<String>,
+        connect: bool,
+    }
+
+    impl EventListener<BytesMut, BytesMut> for UpgradeHandler {
+        async fn on_generic_event(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            event: Box<dyn GenericEvent>,
+        ) -> io::Result<()> {
+            let label = label(event);
+            if self.connect && label.starts_with("ready") {
+                channel.send_message(BytesMut::from("ping")).await?;
+            }
+            self.callback.send(label).ok();
+            Ok(())
+        }
+    }
+
+    impl ListenerAdapter<BytesMut, BytesMut> for UpgradeHandler {
+        async fn on_ready(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        ) -> io::Result<()> {
+            if self.connect {
+                channel.send_message(BytesMut::from("STARTTLS")).await?;
+            }
+            Ok(())
+        }
+
+        async fn on_message_received(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            match (self.connect, &message[..]) {
+                (false, b"STARTTLS") => {
+                    channel.send_message(BytesMut::from("OK")).await?;
+                    channel.send_event(Box::new(SecurityUpgradeEvent))
+                }
+                (false, _) => channel.send_message(message).await,
+                (true, b"OK") => channel.send_event(Box::new(SecurityUpgradeEvent)),
+                (true, _) => {
+                    self.callback
+                        .send(String::from_utf8_lossy(&message).into_owned())
+                        .ok();
+                    channel.close();
+                    Ok(())
+                }
+            }
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn upgrade() {
+        let issuer = issuer();
+        let config = accept_config(&issuer);
+        let (sender, server_events) = mpsc::channel();
+        let server = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                SecurityHandler::new(engine).set_upgrade_enabled(true)
+            })
+            .add_event_listener_provider(move || UpgradeHandler {
+                callback: sender.clone(),
+                connect: false,
+            })
+            .build()
+            .unwrap();
+        let address = server.bind("127.0.0.1:0").unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = Arc::new(config);
+        let (sender, client_events) = mpsc::channel();
+        let client = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let host = ServerName::try_from("localhost").unwrap();
+                let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+                SecurityHandler::new(engine).set_upgrade_enabled(true)
+            })
+            .add_event_listener_provider(move || UpgradeHandler {
+                callback: sender.clone(),
+                connect: true,
+            })
+            .build()
+            .unwrap();
+        client.connect(address).unwrap();
+
+        assert!(
+            client_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "ping");
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+    }
+
+    #[test]
+    fn set_upgrade_enabled() {
+        let config = ClientConfig::builder()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let host = ServerName::try_from("localhost").unwrap();
+        let handler = SecurityHandler::new(ClientConnection::new(Arc::new(config), host).unwrap());
+        assert!(!handler.is_upgrade_enabled());
+        assert!(handler.set_upgrade_enabled(true).is_upgrade_enabled());
     }
 }
