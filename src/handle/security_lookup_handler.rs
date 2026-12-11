@@ -116,6 +116,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DefaultSecurityManagerBuilder;
     use crate::handle::security_handler::tests::{
         TIMEOUT, TestHandler, accept_config, issuer, socket_connect_manager,
     };
@@ -132,10 +133,11 @@ mod tests {
         callback: Sender<String>,
     ) -> (SocketManager, SocketAddr) {
         let config = accept_config(issuer);
+        let security = DefaultSecurityManagerBuilder::new().build();
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
-                SecurityLookupHandler::new(SecurityHandler::new(engine))
+                SecurityLookupHandler::new(SecurityHandler::new(engine, Arc::clone(&security)))
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),

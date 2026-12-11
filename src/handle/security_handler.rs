@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+use crate::SecurityManager;
 use crate::events::{
     SecurityInactiveEvent, SecurityInvalidEvent, SecurityReadyEvent, SecurityShutdownEvent,
     SecurityUpgradeEvent,
@@ -27,9 +28,6 @@ use std::io::{self, Read, Write};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Handler that encrypts a channel with TLS 1.2 or 1.3.
 ///
@@ -43,9 +41,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// remote side fires a [`SecurityInactiveEvent`] and closes the channel, and a disconnect without it fires a
 /// [`SecurityShutdownEvent`].
 ///
-/// With [`set_upgrade_enabled`](Self::set_upgrade_enabled) the channel starts in plaintext, for protocols with
-/// STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away, and the handshake starts once
-/// one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the [`SecurityReadyEvent`] fires.
+/// With [`set_upgrade_enabled`](crate::DefaultSecurityManagerBuilder::set_upgrade_enabled) the channel starts in
+/// plaintext, for protocols with STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away,
+/// and the handshake starts once one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the
+/// [`SecurityReadyEvent`] fires.
 ///
 /// With 0-RTT the next listeners get [`on_ready`](ListenerAdapter::on_ready) before the handshake is complete, and the
 /// [`SecurityReadyEvent`] after it. A client with [`enable_early_data`](rustls::ClientConfig::enable_early_data) sends
@@ -57,8 +56,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct SecurityHandler {
     engine: Result<Connection, rustls::Error>,
-    handshake_timeout: Duration,
-    upgrade_enabled: bool,
+    manager: Arc<SecurityManager>,
     encrypted: bool,
     early_ready: bool,
     early_data: BytesMut,
@@ -68,15 +66,14 @@ pub struct SecurityHandler {
 }
 
 impl SecurityHandler {
-    /// Creates a new handler for the specified engine.
+    /// Creates a new handler for the specified engine, with the settings of the specified [`SecurityManager`].
     ///
     /// The engine is a [`ClientConnection`](rustls::ClientConnection) or a
     /// [`ServerConnection`](rustls::ServerConnection), which decides the side of the session.
-    pub fn new(engine: impl Into<Connection>) -> Self {
+    pub fn new(engine: impl Into<Connection>, manager: Arc<SecurityManager>) -> Self {
         Self {
             engine: Ok(engine.into()),
-            handshake_timeout: DEFAULT_TIMEOUT,
-            upgrade_enabled: false,
+            manager,
             encrypted: false,
             early_ready: false,
             early_data: BytesMut::new(),
@@ -86,34 +83,9 @@ impl SecurityHandler {
         }
     }
 
-    /// Sets the timeout of the handshake, after which the channel is closed. `0` disables it.
-    ///
-    /// Default: `10` seconds
-    pub fn set_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
-        self
-    }
-
-    /// This value is the timeout of the handshake.
-    ///
-    /// Can be set using [`set_handshake_timeout`](Self::set_handshake_timeout).
-    pub fn handshake_timeout(&self) -> Duration {
-        self.handshake_timeout
-    }
-
-    /// Sets whether the channel starts in plaintext, until a next listener sends a [`SecurityUpgradeEvent`].
-    ///
-    /// Default: `false`
-    pub fn set_upgrade_enabled(mut self, enable: bool) -> Self {
-        self.upgrade_enabled = enable;
-        self
-    }
-
-    /// Whether the channel starts in plaintext, until a next listener sends a [`SecurityUpgradeEvent`].
-    ///
-    /// Can be set using [`set_upgrade_enabled`](Self::set_upgrade_enabled).
-    pub fn is_upgrade_enabled(&self) -> bool {
-        self.upgrade_enabled
+    /// The [`SecurityManager`] with the settings of this handler.
+    pub fn security_manager(&self) -> &SecurityManager {
+        &self.manager
     }
 
     fn start_handshake(
@@ -125,7 +97,7 @@ impl SecurityHandler {
             .engine
             .as_mut()
             .map_err(|error| invalid(error.clone()))?;
-        if !self.handshake_timeout.is_zero() {
+        if !self.manager.handshake_timeout.is_zero() {
             let (ready, expired) = (Arc::clone(&self.ready), Arc::clone(&self.expired));
             let thread_channel = channel.thread_channel().clone();
             let timer = move || {
@@ -138,14 +110,14 @@ impl SecurityHandler {
                 .socket_manager()
                 .worker_pool()
                 .provide()
-                .schedule(self.handshake_timeout, timer)?;
+                .schedule(self.manager.handshake_timeout, timer)?;
         }
         flush(engine, channel)?;
         let early = match engine {
             Connection::Client(client) => client.early_data().is_some(),
             Connection::Server(_) => false,
         };
-        if early && !self.upgrade_enabled {
+        if early && !self.manager.upgrade_enabled {
             self.early_ready = true;
             channel.on_ready();
         }
@@ -220,7 +192,7 @@ impl SecurityHandler {
         }
         channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
         if !self.early_ready {
-            if !self.upgrade_enabled {
+            if !self.manager.upgrade_enabled {
                 channel.on_ready();
             }
             return Ok(());
@@ -244,7 +216,7 @@ impl EventListener<BytesMut, BytesMut> for SecurityHandler {
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
         event: Box<dyn GenericEvent>,
     ) -> io::Result<()> {
-        if self.upgrade_enabled && !self.encrypted && event.is::<SecurityUpgradeEvent>() {
+        if self.manager.upgrade_enabled && !self.encrypted && event.is::<SecurityUpgradeEvent>() {
             self.start_handshake(channel)
         } else {
             channel.send_event(event)
@@ -257,7 +229,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
     ) -> io::Result<()> {
-        if self.upgrade_enabled {
+        if self.manager.upgrade_enabled {
             channel.on_ready();
             return Ok(());
         }
@@ -278,7 +250,10 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         };
         self.set_handshake_success(channel)?;
         if !text.is_empty() {
-            if !self.ready.load(Ordering::Acquire) && !self.early_ready && !self.upgrade_enabled {
+            if !self.ready.load(Ordering::Acquire)
+                && !self.early_ready
+                && !self.manager.upgrade_enabled
+            {
                 self.early_ready = true;
                 channel.on_ready();
             }
@@ -397,6 +372,7 @@ fn invalid(error: rustls::Error) -> io::Error {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::DefaultSecurityManagerBuilder;
     use libev::events::GenericEvent;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
@@ -404,6 +380,7 @@ pub(crate) mod tests {
     use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
     use std::net::{SocketAddr, TcpStream};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -519,10 +496,13 @@ pub(crate) mod tests {
         handshake_timeout: Duration,
         callback: Sender<String>,
     ) -> (SocketManager, SocketAddr) {
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_handshake_timeout(handshake_timeout)
+            .build();
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
-                SecurityHandler::new(engine).set_handshake_timeout(handshake_timeout)
+                SecurityHandler::new(engine, Arc::clone(&security))
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),
@@ -547,10 +527,12 @@ pub(crate) mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let config = Arc::new(config);
+        let security = DefaultSecurityManagerBuilder::new().build();
         DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let host = ServerName::try_from("localhost").unwrap();
-                SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
+                let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&security))
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: callback.clone(),
@@ -582,8 +564,7 @@ pub(crate) mod tests {
     fn echo() {
         let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) =
-            socket_accept_manager(accept_config(&issuer), DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(accept_config(&issuer), TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
         client.connect(address).unwrap();
@@ -604,8 +585,7 @@ pub(crate) mod tests {
     fn echo_large() {
         let issuer = issuer();
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) =
-            socket_accept_manager(accept_config(&issuer), DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(accept_config(&issuer), TIMEOUT, sender);
         let payload = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer, payload, sender);
@@ -629,10 +609,9 @@ pub(crate) mod tests {
             Arc::new(config)
         };
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(early_config(), DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(early_config(), TIMEOUT, sender);
         let (sender, rejected_events) = mpsc::channel();
-        let (_rejected, rejected_address) =
-            socket_accept_manager(early_config(), DEFAULT_TIMEOUT, sender);
+        let (_rejected, rejected_address) = socket_accept_manager(early_config(), TIMEOUT, sender);
 
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).unwrap();
@@ -641,11 +620,13 @@ pub(crate) mod tests {
             .with_no_client_auth();
         config.enable_early_data = true;
         let config = Arc::new(config);
+        let security = DefaultSecurityManagerBuilder::new().build();
         let (sender, client_events) = mpsc::channel();
         let client = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let host = ServerName::try_from("localhost").unwrap();
-                SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
+                let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&security))
             })
             .add_event_listener_provider(move || TestHandler {
                 callback: sender.clone(),
@@ -689,8 +670,7 @@ pub(crate) mod tests {
     #[test]
     fn unknown_issuer() {
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) =
-            socket_accept_manager(accept_config(&issuer()), DEFAULT_TIMEOUT, sender);
+        let (_server, address) = socket_accept_manager(accept_config(&issuer()), TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer(), b"ping".to_vec(), sender);
         client.connect(address).unwrap();
@@ -711,22 +691,6 @@ pub(crate) mod tests {
         assert_eq!(
             server_events.recv_timeout(TIMEOUT).unwrap(),
             "invalid TimedOut"
-        );
-    }
-
-    #[test]
-    fn set_handshake_timeout() {
-        let config = ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        let host = ServerName::try_from("localhost").unwrap();
-        let handler = SecurityHandler::new(ClientConnection::new(Arc::new(config), host).unwrap());
-        assert_eq!(handler.handshake_timeout(), DEFAULT_TIMEOUT);
-        assert_eq!(
-            handler
-                .set_handshake_timeout(Duration::ZERO)
-                .handshake_timeout(),
-            Duration::ZERO
         );
     }
 
@@ -797,10 +761,13 @@ pub(crate) mod tests {
         let issuer = issuer();
         let config = accept_config(&issuer);
         let (sender, server_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_upgrade_enabled(true)
+            .build();
         let server = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
-                SecurityHandler::new(engine).set_upgrade_enabled(true)
+                SecurityHandler::new(engine, Arc::clone(&security))
             })
             .add_event_listener_provider(move || UpgradeHandler {
                 callback: sender.clone(),
@@ -817,11 +784,14 @@ pub(crate) mod tests {
             .with_no_client_auth();
         let config = Arc::new(config);
         let (sender, client_events) = mpsc::channel();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_upgrade_enabled(true)
+            .build();
         let client = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let host = ServerName::try_from("localhost").unwrap();
                 let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
-                SecurityHandler::new(engine).set_upgrade_enabled(true)
+                SecurityHandler::new(engine, Arc::clone(&security))
             })
             .add_event_listener_provider(move || UpgradeHandler {
                 callback: sender.clone(),
@@ -844,16 +814,5 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("ready")
         );
-    }
-
-    #[test]
-    fn set_upgrade_enabled() {
-        let config = ClientConfig::builder()
-            .with_root_certificates(RootCertStore::empty())
-            .with_no_client_auth();
-        let host = ServerName::try_from("localhost").unwrap();
-        let handler = SecurityHandler::new(ClientConnection::new(Arc::new(config), host).unwrap());
-        assert!(!handler.is_upgrade_enabled());
-        assert!(handler.set_upgrade_enabled(true).is_upgrade_enabled());
     }
 }

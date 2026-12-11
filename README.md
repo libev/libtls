@@ -55,12 +55,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut config = ClientConfig::with_platform_verifier()?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let config = Arc::new(config);
+    let security = DefaultSecurityManagerBuilder::new().build();
 
     // The handler goes first, so it sees the channel before your listener does
     let manager = DefaultSocketManagerBuilder::new()
         .add_event_listener_provider(move || {
             let host = ServerName::try_from("example.com").unwrap();
-            SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
+            let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+            SecurityHandler::new(engine, Arc::clone(&security))
         })
         .add_event_listener_provider(|| HttpClient) // gets on_ready once the handshake is complete
         .build()?;
@@ -81,11 +83,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_no_client_auth()
         .with_single_cert(chain, key)?;
     let config = Arc::new(config);
+    let security = DefaultSecurityManagerBuilder::new()
+        .set_handshake_timeout(Duration::from_secs(5))
+        .build();
 
     let manager = DefaultSocketManagerBuilder::new()
         .add_event_listener_provider(move || {
             let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
-            SecurityHandler::new(engine).set_handshake_timeout(Duration::from_secs(5))
+            SecurityHandler::new(engine, Arc::clone(&security))
         })
         .add_event_listener_provider(|| HttpServer)
         .build()?;
@@ -96,7 +101,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 Since every channel needs its own session, the handler is added with `add_event_listener_provider`, which creates a new
 connection for each channel. Creating a connection only fails with an invalid configuration, so you will notice it with
-the first channel.
+the first channel. The settings of the handler, like the timeout of the handshake, are kept in one `SecurityManager`
+shared by every channel, which you create with `DefaultSecurityManagerBuilder`.
 
 ### Using Events
 
