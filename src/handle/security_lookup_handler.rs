@@ -31,7 +31,7 @@ use std::io;
 #[derive(Debug)]
 pub struct SecurityLookupHandler {
     handler: SecurityHandler,
-    secure: Option<bool>,
+    encrypted: Option<bool>,
 }
 
 impl SecurityLookupHandler {
@@ -39,7 +39,7 @@ impl SecurityLookupHandler {
     pub fn new(handler: SecurityHandler) -> Self {
         Self {
             handler,
-            secure: None,
+            encrypted: None,
         }
     }
 }
@@ -59,23 +59,23 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
         message: BytesMut,
     ) -> io::Result<()> {
-        let secure = match self.secure {
-            Some(secure) => secure,
+        let encrypted = match self.encrypted {
+            Some(encrypted) => encrypted,
             None => {
                 let Some(&first) = message.first() else {
                     return Ok(());
                 };
-                let secure = first == u8::from(ContentType::Handshake);
-                self.secure = Some(secure);
-                if secure {
+                let encrypted = first == u8::from(ContentType::Handshake);
+                self.encrypted = Some(encrypted);
+                if encrypted {
                     self.handler.on_ready(channel).await?;
                 } else {
                     channel.on_ready();
                 }
-                secure
+                encrypted
             }
         };
-        if secure {
+        if encrypted {
             return self.handler.on_message_received(channel, message).await;
         }
         channel.on_message_received(message);
@@ -86,7 +86,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
     ) -> io::Result<()> {
-        if self.secure == Some(true) {
+        if self.encrypted == Some(true) {
             return self.handler.on_channel_disconnect(channel).await;
         }
         channel.on_channel_disconnect();
@@ -98,14 +98,14 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
         message: BytesMut,
     ) -> io::Result<()> {
-        if self.secure == Some(true) {
+        if self.encrypted == Some(true) {
             return self.handler.write(channel, message).await;
         }
         channel.write(message)
     }
 
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
-        if self.secure == Some(true) {
+        if self.encrypted == Some(true) {
             return self.handler.close(channel).await;
         }
         channel.close();
