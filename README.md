@@ -166,7 +166,18 @@ Other settings you might need:
 - `AlwaysResolvesServerRawPublicKeys` and `AlwaysResolvesClientRawPublicKeys` to send a raw public key instead of a
   certificate ([RFC 7250](https://www.rfc-editor.org/rfc/rfc7250)), with a verifier that requires raw public keys
 - `with_ech` to encrypt the name the client sends (Encrypted Client Hello)
+- `enable_early_data` and `max_early_data_size` to send the first messages before the handshake is complete (0-RTT),
+  which a server only accepts without a `ticketer`, so not together with `SecuritySessionFactory`
 - `KeyLogFile` to write the keys of every session to the file in `SSLKEYLOGFILE`
+
+The handler itself has a few settings, which you collect in a `SecurityManager` with `DefaultSecurityManagerBuilder`:
+
+- `set_handshake_timeout` to close the channel if the handshake takes too long
+- `set_upgrade_enabled` to start in plaintext until a `SecurityUpgradeEvent`, for protocols with STARTTLS
+- `set_secret_key` to get a secret key of the session with `SecurityReadyEvent::secret_key`, for channel binding
+  ([RFC 9266](https://www.rfc-editor.org/rfc/rfc9266))
+- `set_callback_pool` to sign on a separate pool, for keys kept in a hardware security module or a key management
+  service
 
 ## libev
 
