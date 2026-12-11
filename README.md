@@ -1,37 +1,40 @@
 # libtls
 
-A series of tools for [libev](https://github.com/libev/libev) to assist in SSL & TLS layer, built on
-[rustls](https://github.com/rustls/rustls).
+This open source library is intended for encrypting the connections of [libev](https://github.com/libev/libev) with
+TLS, using [rustls](https://github.com/rustls/rustls). It provides event based functionality to build clients and
+servers of any kind, without changing the rest of your application.
 
 ## Overview
 
-The core concepts of libtls have been developed to make encrypted connections easy, on both sides of the connection:
+The core concepts of libtls have been developed to make encrypting connections easy:
 
 1. Interaction  
-    Providing `SecurityHandler` to encrypt every channel with TLS 1.2 or 1.3, as a client with a `ClientConnection`
-    or as a server with a `ServerConnection` of rustls.
+    Providing the `SecurityHandler` to encrypt every channel with TLS 1.2 or 1.3, on the client and the server side.
 2. Event System  
-    Providing a `SecurityReadyEvent` with the parameters of the session once the handshake is complete, and a
-    `SecurityInvalidEvent` if it fails, to know the result of the handshake without much hassle.
-3. Configuration  
-    Taking the `ClientConfig` and `ServerConfig` of rustls as they are, so every setting of rustls is available, with
-    the platform verifier to trust the roots of the operating system.
+    Providing simplified events for the handshake, to respond to its result and the end of a session without much
+    hassle.
+3. Setup  
+    Taking the configurations of rustls as they are, letting you choose every setting of rustls, with the platform
+    verifier to trust the roots of the operating system out of the box.
+
+You can learn more by referencing our [documentation](https://docs.rs/libev-tls).
 
 ## Installation
 
-Replace the `$VERSION` with the latest release version.
+This library is available on crates.io. The latest version is always shown in the
+[GitHub Release](https://github.com/libev/libtls/releases/latest).
 
 ```toml
 [dependencies]
-libev-tls = "$VERSION"
+libev-tls = "$VERSION" # replace $VERSION with the latest version
 libev = "0.10" # required for the SocketManager the handler is added to
 rustls = "0.23" # required for the configurations of the handler
 ```
 
-The minimum Rust version supported by libtls is Rust 1.86.
+The minimum Rust version supported by libtls is **Rust 1.86**.
 
-To compress the certificates ([RFC 8879](https://www.rfc-editor.org/rfc/rfc8879)), enable the `brotli` or the `zlib`
-feature:
+To compress certificates ([RFC 8879](https://www.rfc-editor.org/rfc/rfc8879)), you can also enable the `brotli` or
+the `zlib` feature:
 
 ```toml
 libev-tls = { version = "$VERSION", features = ["brotli"] }
@@ -39,11 +42,12 @@ libev-tls = { version = "$VERSION", features = ["brotli"] }
 
 ## Examples
 
-Some small example usages of the handler supported by this library.
-
-There is a complete [client](examples/echo_client.rs) and [server](examples/echo_server.rs) written as examples.
+We provide a [client](examples/echo_client.rs) and a [server](examples/echo_server.rs) as examples to introduce you to
+libtls. Here are some possible use-cases:
 
 ### Client
+
+Simply connecting to a server, trusting the roots of the operating system:
 
 ```rust
 fn main() -> Result<(), Box<dyn Error>> {
@@ -67,6 +71,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 ### Server
 
+Accepting clients with the certificate and the key from PEM files:
+
 ```rust
 fn main() -> Result<(), Box<dyn Error>> {
     let chain = CertificateDer::pem_file_iter("fullchain.pem")?.collect::<Result<Vec<_>, _>>()?;
@@ -88,18 +94,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-Every channel needs its own session, so the handler is added with `add_event_listener_provider`, which creates a new
-connection for each channel. Creating it fails only if the config is invalid, so it fails on the first channel already.
+Since every channel needs its own session, the handler is added with `add_event_listener_provider`, which creates a new
+connection for each channel. Creating a connection only fails with an invalid configuration, so you will notice it with
+the first channel.
 
 ### Using Events
 
-The handler fires its events to the next listeners of the channel:
+The handler provides a number of events to tell your listeners about the session:
 
-* `SecurityReadyEvent` - The handshake is complete, with the protocol, the cipher suite, the key exchange group, the
-  application protocol, the server name and the certificates of the remote side
-* `SecurityInvalidEvent` - The handshake failed or timed out, and the channel is closed
-* `SecurityInactiveEvent` - The remote side closed the session with a `close_notify` alert
-* `SecurityShutdownEvent` - The channel was disconnected without a `close_notify` alert, so the data may be truncated
+* `SecurityReadyEvent` - Fired once the handshake is complete, with the protocol, cipher suite, key exchange group,
+  application protocol, server name and certificates of the remote side
+* `SecurityInvalidEvent` - Fired if the handshake fails or times out, the channel is closed right after
+* `SecurityInactiveEvent` - Fired once the remote side closes the session with a `close_notify` alert
+* `SecurityShutdownEvent` - Fired if the channel disconnects without a `close_notify` alert, so the data might be
+  truncated
+
+Your event listener could look like this:
 
 ```rust
 impl EventListener<BytesMut, BytesMut> for HttpClient {
@@ -118,17 +128,46 @@ impl EventListener<BytesMut, BytesMut> for HttpClient {
 }
 ```
 
+## Setup
+
+libtls has no settings of its own for the session. Every setting is configured on the `ClientConfig` or the
+`ServerConfig` of rustls, so take a close look at the documentation of rustls as well.
+
+For instance, a server that only accepts clients with a certificate uses `WebPkiClientVerifier`:
+
+```rust
+fn main() -> Result<(), Box<dyn Error>> {
+    // Only accepts clients with a certificate signed by one of the roots
+    // Use allow_unauthenticated to make the certificate optional
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let config = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)?;
+    let config = Arc::new(config);
+    // ...
+}
+```
+
+The certificates of the client are available with `SecurityReadyEvent::peer_certificates` once the handshake is done.
+
+Other settings you might need:
+
+- `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends
+- `session_storage`, `ticketer` and `resumption` to resume sessions
+- `with_crls` to reject revoked certificates
+- `with_single_cert_with_ocsp` to send whether the certificate is revoked
+- `KeyLogFile` to write the keys of every session to the file in `SSLKEYLOGFILE`
+
 ## libev
 
-libtls is an extension of [libev](https://github.com/libev/libev), and does not open sockets on its own. The
-`SecurityHandler` is an event listener of libev: it decrypts every message before the next listeners get it, and
-encrypts every message they send. Everything else, such as connecting, binding, threads and timeouts, is done by the
-`SocketManager` of libev, so read its [documentation](https://docs.rs/libev) to build the rest of your application.
+libtls is an extension of [libev](https://github.com/libev/libev) and does not open any sockets on its own. The
+`SecurityHandler` is an event listener of libev, which decrypts every message before your listeners receive it and
+encrypts every message they send. Everything else, like connecting, binding, threads and timeouts, is handled by the
+`SocketManager` of libev. You can learn more by referencing its [documentation](https://docs.rs/libev).
 
 ## Contributing to libtls
 
-If you want to contribute to libtls, make sure to base your branch off of the master branch (or a feature-branch) and
-create your PR into that same branch.
+If you want to contribute to libtls, make sure to base your branch off of our **master** branch (or a feature-branch)
+and create your PR into that **same** branch.
 
-Please follow the [Contributing Guidelines](https://github.com/libev/libev/blob/master/.github/CONTRIBUTING.md) of
-libev.
+Please follow our [Contributing Guidelines](https://github.com/libev/libev/blob/master/.github/CONTRIBUTING.md).
