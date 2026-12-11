@@ -154,8 +154,12 @@ Other settings you might need:
 
 - `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends
 - `session_storage`, `ticketer` and `resumption` to resume sessions
+- `SecuritySessionFactory` of libtls to resume sessions on every server that shares the same keys
 - `with_crls` to reject revoked certificates
 - `with_single_cert_with_ocsp` to send whether the certificate is revoked
+- `AlwaysResolvesServerRawPublicKeys` and `AlwaysResolvesClientRawPublicKeys` to send a raw public key instead of a
+  certificate ([RFC 7250](https://www.rfc-editor.org/rfc/rfc7250)), with a verifier that requires raw public keys
+- `with_ech` to encrypt the name the client sends (Encrypted Client Hello)
 - `KeyLogFile` to write the keys of every session to the file in `SSLKEYLOGFILE`
 
 ## libev
