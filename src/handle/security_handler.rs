@@ -194,15 +194,15 @@ impl SecurityHandler {
         if engine.is_handshaking() || self.ready.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let secret_key = self
-            .manager
-            .secret_key
-            .as_ref()
-            .and_then(|(label, context, length)| {
-                engine
-                    .export_keying_material(vec![0; *length], label, context.as_deref())
-                    .ok()
-            });
+        let secret_key = self.manager.secret_key.as_ref().and_then(|secret| {
+            engine
+                .export_keying_material(
+                    vec![0; secret.length],
+                    &secret.label,
+                    secret.context.as_deref(),
+                )
+                .ok()
+        });
         channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine, secret_key)));
         if !self.early_ready {
             if !self.manager.upgrade_enabled {
