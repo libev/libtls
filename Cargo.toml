@@ -20,7 +20,7 @@ undocumented_unsafe_blocks = "warn"
 [dependencies]
 aws-lc-rs = { version = "1.19.0", default-features = false }
 bytes = "1.12.2"
-libev = "0.10.1"
+libev = "0.11.0"
 log = { version = "0.4.35", features = ["kv"] }
 rustls = "0.23.48"
 rustls-platform-verifier = "0.7.1"

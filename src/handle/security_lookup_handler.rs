@@ -120,11 +120,11 @@ mod tests {
     use crate::handle::security_handler::tests::{
         TIMEOUT, TestHandler, accept_config, issuer, socket_connect_manager,
     };
+    use libev::entities::channel::concrete::DetachedChannel;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{CertifiedIssuer, KeyPair};
     use rustls::ServerConnection;
-    use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::mpsc::{self, Sender};
 
@@ -149,15 +149,6 @@ mod tests {
             .unwrap();
         let address = manager.bind("127.0.0.1:0").unwrap();
         (manager, address)
-    }
-
-    fn echo_plaintext(address: SocketAddr, payload: &[u8]) -> Vec<u8> {
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        stream.write_all(payload).unwrap();
-        let mut received = vec![0; payload.len()];
-        stream.read_exact(&mut received).unwrap();
-        received
     }
 
     #[test]
@@ -186,11 +177,30 @@ mod tests {
 
     #[test]
     fn plaintext() {
+        let config = accept_config(&issuer());
+        let security = DefaultSecurityManagerBuilder::new().build();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_lookup_manager(&issuer(), sender);
+        for payload in [&b"plain"[..], b"a"] {
+            let (config, security, callback) =
+                (Arc::clone(&config), Arc::clone(&security), sender.clone());
+            let builder = DefaultSocketManagerBuilder::new()
+                .add_event_listener_provider(move || {
+                    let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                    SecurityLookupHandler::new(SecurityHandler::new(engine, Arc::clone(&security)))
+                })
+                .add_event_listener_provider(move || TestHandler {
+                    callback: callback.clone(),
+                    payload: Vec::new(),
+                    received: Vec::new(),
+                    ready: true,
+                });
+            let mut channel = DetachedChannel::new(builder).unwrap();
+            channel
+                .on_message_received(BytesMut::from(payload))
+                .unwrap();
 
-        assert_eq!(echo_plaintext(address, b"plain"), b"plain");
-        assert_eq!(echo_plaintext(address, b"a"), b"a");
+            assert_eq!(channel.sent_messages().concat(), payload);
+        }
         assert!(server_events.try_recv().is_err());
     }
 }
