@@ -19,7 +19,7 @@ use crate::events::{
     SecurityInactiveEvent, SecurityInvalidEvent, SecurityReadyEvent, SecurityShutdownEvent,
     SecurityUpgradeEvent,
 };
-use bytes::{BufMut, BytesMut};
+use bytes::{Bytes, BytesMut};
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
@@ -353,12 +353,12 @@ fn flush(
     engine: &mut Connection,
     channel: &mut BufferedChannel<BytesMut, BytesMut>,
 ) -> io::Result<()> {
-    let mut buffer = BytesMut::new();
+    let mut buffer = Vec::new();
     while engine.wants_write() {
-        engine.write_tls(&mut (&mut buffer).writer())?;
+        engine.write_tls(&mut buffer)?;
     }
     if !buffer.is_empty() {
-        channel.write(buffer)?;
+        channel.write(Bytes::from(buffer).into())?;
         channel.flush();
     }
     Ok(())
