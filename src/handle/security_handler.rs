@@ -190,7 +190,16 @@ impl SecurityHandler {
         if engine.is_handshaking() || self.ready.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine)));
+        let secret_key = self
+            .manager
+            .secret_key
+            .as_ref()
+            .and_then(|(label, context, length)| {
+                engine
+                    .export_keying_material(vec![0; *length], label, context.as_deref())
+                    .ok()
+            });
+        channel.on_generic_event(Box::new(SecurityReadyEvent::new(engine, secret_key)));
         if !self.early_ready {
             if !self.manager.upgrade_enabled {
                 channel.on_ready();
@@ -452,14 +461,18 @@ pub(crate) mod tests {
 
     fn label(mut event: Box<dyn GenericEvent>) -> String {
         if let Some(event) = event.downcast_mut::<SecurityReadyEvent>() {
-            format!(
+            let ready = format!(
                 "ready {:?} {:?} {:?} {:?} {}",
                 event.protocol(),
                 event.handshake_type(),
                 event.encrypt_group().map(|group| group.name()),
                 event.host(),
                 event.peer_certificates().len()
-            )
+            );
+            match event.secret_key() {
+                Some(key) => format!("{ready} {key:?}"),
+                None => ready,
+            }
         } else if event.is::<SecurityInactiveEvent>() {
             "inactive".to_owned()
         } else if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
@@ -665,6 +678,61 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("ready")
         );
+    }
+
+    #[test]
+    fn secret_key() {
+        let issuer = issuer();
+        let config = accept_config(&issuer);
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_secret_key(b"EXPORTER-Channel-Binding".to_vec(), None, 32)
+            .build();
+        let server_security = Arc::clone(&security);
+        let (sender, server_events) = mpsc::channel();
+        let server = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&server_security))
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: sender.clone(),
+                payload: Vec::new(),
+                received: Vec::new(),
+                ready: false,
+            })
+            .build()
+            .unwrap();
+        let address = server.bind("127.0.0.1:0").unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = Arc::new(config);
+        let (sender, client_events) = mpsc::channel();
+        let client = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let host = ServerName::try_from("localhost").unwrap();
+                let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&security))
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: sender.clone(),
+                payload: b"ping".to_vec(),
+                received: Vec::new(),
+                ready: false,
+            })
+            .build()
+            .unwrap();
+        client.connect(address).unwrap();
+
+        let client_ready = client_events.recv_timeout(TIMEOUT).unwrap();
+        let server_ready = server_events.recv_timeout(TIMEOUT).unwrap();
+        let client_key = client_ready.rsplit_once(" [").unwrap().1;
+        let server_key = server_ready.rsplit_once(" [").unwrap().1;
+        assert_eq!(client_key, server_key);
+        assert_eq!(client_key.split(", ").count(), 32);
     }
 
     #[test]

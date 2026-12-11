@@ -30,10 +30,11 @@ pub struct SecurityReadyEvent {
     host: Option<String>,
     peer_certificates: Vec<CertificateDer<'static>>,
     handshake_type: HandshakeKind,
+    secret_key: Option<Vec<u8>>,
 }
 
 impl SecurityReadyEvent {
-    pub(crate) fn new(engine: &Connection) -> Self {
+    pub(crate) fn new(engine: &Connection, secret_key: Option<Vec<u8>>) -> Self {
         let host = match engine {
             Connection::Client(_) => None,
             Connection::Server(engine) => engine.server_name().map(str::to_owned),
@@ -52,6 +53,7 @@ impl SecurityReadyEvent {
             handshake_type: engine
                 .handshake_kind()
                 .expect("handshake type is known after the handshake"),
+            secret_key,
         }
     }
 
@@ -89,6 +91,13 @@ impl SecurityReadyEvent {
     /// Returns whether the handshake was full, full with a retry, or resumed a previous session.
     pub fn handshake_type(&self) -> HandshakeKind {
         self.handshake_type
+    }
+
+    /// Returns the secret key exported from the session ([RFC 5705](https://www.rfc-editor.org/rfc/rfc5705)), which
+    /// both sides get the same, or `None` if it was not requested with
+    /// [`set_secret_key`](crate::DefaultSecurityManagerBuilder::set_secret_key) or its length is `0`.
+    pub fn secret_key(&self) -> Option<&[u8]> {
+        self.secret_key.as_deref()
     }
 }
 
