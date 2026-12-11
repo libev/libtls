@@ -21,6 +21,7 @@ use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
 use libev::requests::sockactions::SocketAction;
+use libev_tls::DefaultSecurityManagerBuilder;
 use libev_tls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libev_tls::handle::SecurityHandler;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -114,6 +115,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     config.alpn_protocols = vec![b"echo".to_vec()];
     let config = Arc::new(config);
 
+    let security = DefaultSecurityManagerBuilder::new().build();
     let (ready, channels) = mpsc::channel();
     let manager = DefaultSocketManagerBuilder::new()
         // The handler goes first, so it sees the channel before your listener does
@@ -123,7 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .add_event_listener_provider(move || {
             let host = ServerName::try_from("localhost").unwrap();
             let engine = ClientConnection::new(Arc::clone(&config), host).expect("invalid config");
-            SecurityHandler::new(engine)
+            SecurityHandler::new(engine, Arc::clone(&security))
         })
         .add_event_listener_provider(move || EchoClientExample {
             ready: ready.clone(),

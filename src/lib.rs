@@ -24,6 +24,7 @@
 //!
 //! ```no_run
 //! use libev::DefaultSocketManagerBuilder;
+//! use libev_tls::DefaultSecurityManagerBuilder;
 //! use libev_tls::handle::SecurityHandler;
 //! use libev_tls::rustls_platform_verifier::ConfigVerifierExt;
 //! use rustls::pki_types::ServerName;
@@ -32,10 +33,12 @@
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = Arc::new(ClientConfig::with_platform_verifier()?);
+//! let security = DefaultSecurityManagerBuilder::new().build();
 //! let manager = DefaultSocketManagerBuilder::new()
 //!     .add_event_listener_provider(move || {
 //!         let host = ServerName::try_from("example.com").unwrap();
-//!         SecurityHandler::new(ClientConnection::new(Arc::clone(&config), host).unwrap())
+//!         let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+//!         SecurityHandler::new(engine, Arc::clone(&security))
 //!     })
 //!     .build()?;
 //! manager.connect("example.com:443")?;
@@ -58,5 +61,10 @@ pub mod events;
 pub mod handle;
 /// The keys of the session tickets shared between servers.
 pub mod utils;
+
+mod default_security_manager_builder;
+pub use default_security_manager_builder::DefaultSecurityManagerBuilder;
+mod security_manager;
+pub use security_manager::SecurityManager;
 
 pub use rustls_platform_verifier;

@@ -65,7 +65,7 @@ body:
 
       The provided text will be rendered as Rust code, so you don't have to provide a Code block for it.
     render: rust
-    placeholder: 'let handler = SecurityHandler::new(ClientConnection::new(config, host)?);'
+    placeholder: 'let handler = SecurityHandler::new(ClientConnection::new(config, host)?, security);'
   validations:
     required: true
 - type: textarea

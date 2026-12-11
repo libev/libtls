@@ -30,7 +30,7 @@ impl SecurityInvalidEvent {
     }
 
     /// Returns the error that describes the failure: [`TimedOut`](io::ErrorKind::TimedOut) when the handshake took
-    /// longer than the [`handshake_timeout`](crate::handle::SecurityHandler::handshake_timeout),
+    /// longer than the [`handshake_timeout`](crate::SecurityManager::handshake_timeout),
     /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) when the remote side disconnected, and
     /// [`InvalidData`](io::ErrorKind::InvalidData) when the remote side broke the protocol.
     pub fn error(&self) -> &io::Error {
