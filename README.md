@@ -170,4 +170,4 @@ encrypts every message they send. Everything else, like connecting, binding, thr
 If you want to contribute to libtls, make sure to base your branch off of our **master** branch (or a feature-branch)
 and create your PR into that **same** branch.
 
-Please follow our [Contributing Guidelines](https://github.com/libev/libev/blob/master/.github/CONTRIBUTING.md).
+Please follow our [Contributing Guidelines](https://github.com/libev/libtls/blob/master/.github/CONTRIBUTING.md).
