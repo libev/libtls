@@ -186,6 +186,11 @@ libtls is an extension of [libev](https://github.com/libev/libev) and does not o
 encrypts every message they send. Everything else, like connecting, binding, threads and timeouts, is handled by the
 `SocketManager` of libev. You can learn more by referencing its [documentation](https://docs.rs/libev).
 
+## libdtls
+
+If you need the same over UDP, take a look at [libdtls](https://github.com/libudp/libdtls). It is the DTLS layer of
+[libudp](https://github.com/libudp/libudp), built the same way as libtls is for libev.
+
 ## Contributing to libtls
 
 If you want to contribute to libtls, make sure to base your branch off of our **master** branch (or a feature-branch)
