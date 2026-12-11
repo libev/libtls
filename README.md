@@ -113,7 +113,7 @@ The handler provides a number of events to tell your listeners about the session
 * `SecurityInvalidEvent` - Fired if the handshake fails or times out, the channel is closed right after
 * `SecurityInactiveEvent` - Fired once the remote side closes the session with a `close_notify` alert
 * `SecurityShutdownEvent` - Fired if the channel disconnects without a `close_notify` alert, so the data might be
-  truncated
+  truncated, unless your listener closed the channel first
 
 Your event listener could look like this:
 
