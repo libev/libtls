@@ -15,6 +15,7 @@
  */
 
 use crate::SecurityManager;
+use libev::utils::concurrent::ScheduledThreadPoolExecutor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,9 +32,7 @@ use std::time::Duration;
 /// ```
 #[derive(Clone, Debug)]
 pub struct DefaultSecurityManagerBuilder {
-    handshake_timeout: Duration,
-    upgrade_enabled: bool,
-    secret_key: Option<(Vec<u8>, Option<Vec<u8>>, usize)>,
+    manager: SecurityManager,
 }
 
 impl Default for DefaultSecurityManagerBuilder {
@@ -48,9 +47,12 @@ impl DefaultSecurityManagerBuilder {
     /// Note that these defaults can potentially change in the future.
     pub fn new() -> Self {
         Self {
-            handshake_timeout: Duration::from_secs(10),
-            upgrade_enabled: false,
-            secret_key: None,
+            manager: SecurityManager {
+                handshake_timeout: Duration::from_secs(10),
+                upgrade_enabled: false,
+                secret_key: None,
+                callback_pool: None,
+            },
         }
     }
 
@@ -58,7 +60,7 @@ impl DefaultSecurityManagerBuilder {
     ///
     /// Default: `10` seconds
     pub fn set_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
+        self.manager.handshake_timeout = timeout;
         self
     }
 
@@ -67,7 +69,7 @@ impl DefaultSecurityManagerBuilder {
     ///
     /// Default: `false`
     pub fn set_upgrade_enabled(mut self, enable: bool) -> Self {
-        self.upgrade_enabled = enable;
+        self.manager.upgrade_enabled = enable;
         self
     }
 
@@ -84,17 +86,25 @@ impl DefaultSecurityManagerBuilder {
         context: Option<Vec<u8>>,
         length: usize,
     ) -> Self {
-        self.secret_key = Some((label, context, length));
+        self.manager.secret_key = Some((label, context, length));
+        self
+    }
+
+    /// Sets the [`ScheduledThreadPoolExecutor`] that runs the steps of the handshake which might block, like signing
+    /// with a key kept in a hardware security module or a key management service. Use a separate pool, not the
+    /// [`worker_pool`](libev::SocketManager::worker_pool), so the channels of the event loop are not blocked meanwhile.
+    ///
+    /// With a key in memory this only makes the handshake slower.
+    ///
+    /// Default: `None`, the handshake runs on the thread of the channel
+    pub fn set_callback_pool(mut self, pool: ScheduledThreadPoolExecutor) -> Self {
+        self.manager.callback_pool = Some(pool);
         self
     }
 
     /// Builds a new [`SecurityManager`] instance with the settings of this builder.
     pub fn build(&self) -> Arc<SecurityManager> {
-        Arc::new(SecurityManager {
-            handshake_timeout: self.handshake_timeout,
-            upgrade_enabled: self.upgrade_enabled,
-            secret_key: self.secret_key.clone(),
-        })
+        Arc::new(self.manager.clone())
     }
 }
 
@@ -107,6 +117,7 @@ mod tests {
         let manager = DefaultSecurityManagerBuilder::new().build();
         assert_eq!(manager.handshake_timeout(), Duration::from_secs(10));
         assert!(!manager.is_upgrade_enabled());
+        assert!(manager.callback_pool().is_none());
 
         let manager = DefaultSecurityManagerBuilder::new()
             .set_handshake_timeout(Duration::ZERO)

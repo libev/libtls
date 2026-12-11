@@ -23,6 +23,7 @@ use bytes::{BufMut, BytesMut};
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
+use libev::utils::concurrent::CompletableFuture;
 use rustls::Connection;
 use std::io::{self, Read, Write};
 use std::mem;
@@ -141,37 +142,38 @@ impl SecurityHandler {
         Ok(())
     }
 
-    fn unwrap(
+    async fn unwrap(
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
-        mut data: &[u8],
+        message: BytesMut,
     ) -> io::Result<Option<(BytesMut, bool)>> {
-        let mut text = BytesMut::new();
-        let mut closed = false;
-        while !data.is_empty() {
-            let engine = self
-                .engine
-                .as_mut()
-                .map_err(|error| invalid(error.clone()))?;
-            if engine.read_tls(&mut data)? == 0 {
-                break;
+        let engine = self
+            .engine
+            .as_mut()
+            .map_err(|error| invalid(error.clone()))?;
+        let result = match &self.manager.callback_pool {
+            Some(pool) if engine.is_handshaking() => {
+                let Ok(mut engine) =
+                    mem::replace(&mut self.engine, Err(rustls::Error::HandshakeNotComplete))
+                else {
+                    unreachable!("engine is checked above");
+                };
+                let future = CompletableFuture::new();
+                let completer = future.clone();
+                pool.provide().execute(move || {
+                    let result = read_packets(&mut engine, &message);
+                    completer.complete((engine, result));
+                })?;
+                let (engine, result) = future.await?;
+                self.engine = Ok(engine);
+                result?
             }
-            let state = match engine.process_new_packets() {
-                Ok(state) => state,
-                Err(error) => return self.error(channel, error).map(|_| None),
-            };
-            if let Connection::Server(server) = &mut *engine {
-                if let Some(mut early) = server.early_data() {
-                    let mut early_text = Vec::new();
-                    early.read_to_end(&mut early_text)?;
-                    text.extend_from_slice(&early_text);
-                }
-            }
-            let start = text.len();
-            text.resize(start + state.plaintext_bytes_to_read(), 0);
-            engine.reader().read_exact(&mut text[start..])?;
-            closed |= state.peer_has_closed();
-        }
+            _ => read_packets(engine, &message)?,
+        };
+        let (text, closed) = match result {
+            Ok(result) => result,
+            Err(error) => return self.error(channel, error).map(|_| None),
+        };
         let engine = self
             .engine
             .as_mut()
@@ -254,7 +256,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
             channel.on_message_received(message);
             return Ok(());
         }
-        let Some((text, closed)) = self.unwrap(channel, &message)? else {
+        let Some((text, closed)) = self.unwrap(channel, message).await? else {
             return Ok(());
         };
         self.set_handshake_success(channel)?;
@@ -358,6 +360,35 @@ fn flush(
     Ok(())
 }
 
+fn read_packets(
+    engine: &mut Connection,
+    mut data: &[u8],
+) -> io::Result<Result<(BytesMut, bool), rustls::Error>> {
+    let mut text = BytesMut::new();
+    let mut closed = false;
+    while !data.is_empty() {
+        if engine.read_tls(&mut data)? == 0 {
+            break;
+        }
+        let state = match engine.process_new_packets() {
+            Ok(state) => state,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Connection::Server(server) = &mut *engine {
+            if let Some(mut early) = server.early_data() {
+                let mut early_text = Vec::new();
+                early.read_to_end(&mut early_text)?;
+                text.extend_from_slice(&early_text);
+            }
+        }
+        let start = text.len();
+        text.resize(start + state.plaintext_bytes_to_read(), 0);
+        engine.reader().read_exact(&mut text[start..])?;
+        closed |= state.peer_has_closed();
+    }
+    Ok(Ok((text, closed)))
+}
+
 fn write_text(
     engine: &mut Connection,
     channel: &mut BufferedChannel<BytesMut, BytesMut>,
@@ -383,12 +414,19 @@ pub(crate) mod tests {
     use super::*;
     use crate::DefaultSecurityManagerBuilder;
     use libev::events::GenericEvent;
+    use libev::utils::concurrent::ScheduledThreadPoolExecutor;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::crypto::aws_lc_rs::sign::any_supported_type;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+    use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+    use rustls::{
+        ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
+        SignatureAlgorithm, SignatureScheme,
+    };
     use std::net::{SocketAddr, TcpStream};
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread::{self, ThreadId};
     use std::time::Duration;
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
@@ -733,6 +771,112 @@ pub(crate) mod tests {
         let server_key = server_ready.rsplit_once(" [").unwrap().1;
         assert_eq!(client_key, server_key);
         assert_eq!(client_key.split(", ").count(), 32);
+    }
+
+    #[derive(Debug)]
+    struct SlowSigningKey {
+        key: Arc<dyn SigningKey>,
+        thread: Sender<ThreadId>,
+    }
+
+    impl SigningKey for SlowSigningKey {
+        fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+            let signer = self.key.choose_scheme(offered)?;
+            Some(Box::new(SlowSigner {
+                signer,
+                thread: self.thread.clone(),
+            }))
+        }
+
+        fn algorithm(&self) -> SignatureAlgorithm {
+            self.key.algorithm()
+        }
+    }
+
+    #[derive(Debug)]
+    struct SlowSigner {
+        signer: Box<dyn Signer>,
+        thread: Sender<ThreadId>,
+    }
+
+    impl Signer for SlowSigner {
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+            thread::sleep(Duration::from_millis(200));
+            self.thread.send(thread::current().id()).ok();
+            self.signer.sign(message)
+        }
+
+        fn scheme(&self) -> SignatureScheme {
+            self.signer.scheme()
+        }
+    }
+
+    #[test]
+    fn callback_pool() {
+        let issuer = issuer();
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec!["localhost".to_owned()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let (sender, signer_threads) = mpsc::channel();
+        let key = SlowSigningKey {
+            key: any_supported_type(&key).unwrap(),
+            thread: sender,
+        };
+        let key = CertifiedKey::new(vec![certificate.der().clone()], Arc::new(key));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
+        let config = Arc::new(config);
+
+        let pool = ScheduledThreadPoolExecutor::new(1, 64).unwrap();
+        let (sender, pool_threads) = mpsc::channel();
+        pool.provide()
+            .execute(move || {
+                sender.send(thread::current().id()).ok();
+            })
+            .unwrap();
+        let security = DefaultSecurityManagerBuilder::new()
+            .set_callback_pool(pool)
+            .build();
+        let (sender, server_events) = mpsc::channel();
+        let server = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&security))
+            })
+            .add_event_listener_provider(move || TestHandler {
+                callback: sender.clone(),
+                payload: Vec::new(),
+                received: Vec::new(),
+                ready: false,
+            })
+            .build()
+            .unwrap();
+        let address = server.bind("127.0.0.1:0").unwrap();
+        let (sender, client_events) = mpsc::channel();
+        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        client.connect(address).unwrap();
+
+        assert!(
+            client_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert_eq!(client_events.recv_timeout(TIMEOUT).unwrap(), "echo");
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert_eq!(
+            signer_threads.recv_timeout(TIMEOUT).unwrap(),
+            pool_threads.recv_timeout(TIMEOUT).unwrap()
+        );
     }
 
     #[test]
