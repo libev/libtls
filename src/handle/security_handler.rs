@@ -436,12 +436,11 @@ pub(crate) mod tests {
         Arc::new(config)
     }
 
-    fn socket_accept_manager(
-        issuer: &CertifiedIssuer<'static, KeyPair>,
+    pub(crate) fn socket_accept_manager(
+        config: Arc<ServerConfig>,
         handshake_timeout: Duration,
         callback: Sender<String>,
     ) -> (SocketManager, SocketAddr) {
-        let config = accept_config(issuer);
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
                 let engine = ServerConnection::new(Arc::clone(&config)).unwrap();
@@ -487,7 +486,8 @@ pub(crate) mod tests {
     fn echo() {
         let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(&issuer, DEFAULT_TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer), DEFAULT_TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
         client.connect(address).unwrap();
@@ -508,7 +508,8 @@ pub(crate) mod tests {
     fn echo_large() {
         let issuer = issuer();
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(&issuer, DEFAULT_TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer), DEFAULT_TIMEOUT, sender);
         let payload = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer, payload, sender);
@@ -526,7 +527,8 @@ pub(crate) mod tests {
     #[test]
     fn unknown_issuer() {
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(&issuer(), DEFAULT_TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer()), DEFAULT_TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
         let client = socket_connect_manager(&issuer(), b"ping".to_vec(), sender);
         client.connect(address).unwrap();
@@ -541,7 +543,7 @@ pub(crate) mod tests {
     fn handshake_timeout() {
         let (sender, server_events) = mpsc::channel();
         let (_server, address) =
-            socket_accept_manager(&issuer(), Duration::from_millis(100), sender);
+            socket_accept_manager(accept_config(&issuer()), Duration::from_millis(100), sender);
         let _stream = TcpStream::connect(address).unwrap();
 
         assert_eq!(
