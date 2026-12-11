@@ -10,6 +10,10 @@ keywords = ["tls", "rustls", "network", "socket", "ssl"]
 categories = ["network-programming", "cryptography", "asynchronous"]
 exclude = [".github"]
 
+[features]
+brotli = ["rustls/brotli"]
+zlib = ["rustls/zlib"]
+
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 

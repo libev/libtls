@@ -43,6 +43,13 @@
 //! # }
 //! ```
 //!
+//! # Features
+//!
+//! * `brotli` - Compresses the certificates with brotli ([RFC 8879](https://www.rfc-editor.org/rfc/rfc8879))
+//! * `zlib` - Compresses the certificates with zlib ([RFC 8879](https://www.rfc-editor.org/rfc/rfc8879))
+//!
+//! Both sides of the session need the same algorithm, otherwise the certificates are sent uncompressed.
+//!
 //! [`SecurityHandler`]: handle::SecurityHandler
 
 /// The events that the handler fires to the next listeners of the channel.

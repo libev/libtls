@@ -30,6 +30,13 @@ rustls = "0.23" # required for the configurations of the handler
 
 The minimum Rust version supported by libtls is Rust 1.86.
 
+To compress the certificates ([RFC 8879](https://www.rfc-editor.org/rfc/rfc8879)), enable the `brotli` or the `zlib`
+feature:
+
+```toml
+libev-tls = { version = "$VERSION", features = ["brotli"] }
+```
+
 ## Examples
 
 Some small example usages of the handler supported by this library.
