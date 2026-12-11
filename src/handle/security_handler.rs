@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///
 /// When a next listener closes the channel, a `close_notify` alert is sent before it. A `close_notify` alert from the
 /// remote side fires a [`SecurityInactiveEvent`] and closes the channel, and a disconnect without it fires a
-/// [`SecurityShutdownEvent`].
+/// [`SecurityShutdownEvent`], unless this side closed the channel first.
 ///
 /// With [`set_upgrade_enabled`](crate::DefaultSecurityManagerBuilder::set_upgrade_enabled) the channel starts in
 /// plaintext, for protocols with STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away,
@@ -59,6 +59,7 @@ pub struct SecurityHandler {
     engine: Result<Connection, rustls::Error>,
     manager: Arc<SecurityManager>,
     encrypted: bool,
+    closed: bool,
     early_ready: bool,
     early_data: BytesMut,
     early_length: usize,
@@ -76,6 +77,7 @@ impl SecurityHandler {
             engine: Ok(engine.into()),
             manager,
             encrypted: false,
+            closed: false,
             early_ready: false,
             early_data: BytesMut::new(),
             early_length: 0,
@@ -292,9 +294,10 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
                     )
                 };
                 channel.on_generic_event(Box::new(SecurityInvalidEvent::new(error)));
-            } else if !engine
-                .process_new_packets()
-                .is_ok_and(|state| state.peer_has_closed())
+            } else if !self.closed
+                && !engine
+                    .process_new_packets()
+                    .is_ok_and(|state| state.peer_has_closed())
             {
                 let error = io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -336,6 +339,7 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
     }
 
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
+        self.closed = true;
         if let (true, Ok(engine)) = (self.encrypted, &mut self.engine) {
             engine.send_close_notify();
             flush(engine, channel).ok();
@@ -630,6 +634,11 @@ pub(crate) mod tests {
             "ready TLSv1_3 Full Some(X25519MLKEM768) Some(\"localhost\") 0"
         );
         assert_eq!(server_events.recv_timeout(TIMEOUT).unwrap(), "inactive");
+        assert!(
+            !client_events
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok_and(|event| event.starts_with("shutdown"))
+        );
     }
 
     #[test]
