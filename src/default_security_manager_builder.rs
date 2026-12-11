@@ -15,6 +15,7 @@
  */
 
 use crate::SecurityManager;
+use crate::security_manager::Secret;
 use libev::utils::concurrent::ScheduledThreadPoolExecutor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,7 +87,11 @@ impl DefaultSecurityManagerBuilder {
         context: Option<Vec<u8>>,
         length: usize,
     ) -> Self {
-        self.manager.secret_key = Some((label, context, length));
+        self.manager.secret_key = Some(Secret {
+            label,
+            context,
+            length,
+        });
         self
     }
 
