@@ -32,10 +32,11 @@ use std::sync::mpsc::{self, Sender};
 use std::{env, fs, io};
 
 type Channel = BufferedChannel<BytesMut, BytesMut>;
+type Thread = ThreadChannel<BytesMut, BytesMut>;
 
 struct EchoClientExample {
     // Gets the channel once the handshake is complete, and None once it is disconnected
-    ready: Sender<Option<ThreadChannel<BytesMut, BytesMut>>>,
+    ready: Sender<Option<Thread>>,
 }
 
 // The events of libev-tls are user defined events of libev. on_generic_event gets them
