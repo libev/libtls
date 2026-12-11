@@ -56,5 +56,7 @@
 pub mod events;
 /// The handler that encrypts a channel.
 pub mod handle;
+/// The keys of the session tickets shared between servers.
+pub mod utils;
 
 pub use rustls_platform_verifier;

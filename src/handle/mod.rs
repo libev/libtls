@@ -18,4 +18,6 @@ mod security_handler;
 mod security_lookup_handler;
 
 pub use security_handler::SecurityHandler;
+#[cfg(test)]
+pub(crate) use security_handler::tests;
 pub use security_lookup_handler::SecurityLookupHandler;
