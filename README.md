@@ -27,7 +27,7 @@ This library is available on crates.io. The latest version is always shown in th
 ```toml
 [dependencies]
 libev-tls = "$VERSION" # replace $VERSION with the latest version
-libev = "0.10" # required for the SocketManager the handler is added to
+libev = "0.11" # required for the SocketManager the handler is added to
 rustls = "0.23" # required for the configurations of the handler
 ```
 
