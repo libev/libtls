@@ -22,7 +22,7 @@ use rustls::server::ProducesTickets;
 use crate::utils::TicketSecret;
 use crate::utils::session::SecuritySession;
 
-/// Builds the session tickets of a server with keys shared between servers.
+/// Used to build the session tickets of a server with keys shared between servers.
 ///
 /// Set the result of [`build`](Self::build) as the [`ticketer`](rustls::ServerConfig::ticketer) of every server that
 /// should resume the sessions of the others, and give all of them the same keys with

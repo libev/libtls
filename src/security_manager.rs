@@ -18,7 +18,7 @@ use libev::utils::concurrent::ScheduledThreadPoolExecutor;
 use std::fmt;
 use std::time::Duration;
 
-/// Settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
+/// Represents the settings of the [`SecurityHandler`](crate::handle::SecurityHandler) of every channel, created with
 /// [`DefaultSecurityManagerBuilder`](crate::DefaultSecurityManagerBuilder).
 #[derive(Clone)]
 pub struct SecurityManager {

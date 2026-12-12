@@ -16,7 +16,7 @@
 
 use libev::events::GenericEvent;
 
-/// Indicates that a [`SecurityEndpointHandler`](crate::handle::SecurityEndpointHandler) chose the configuration of
+/// Indicates that a [`SecurityEndpointHandler`](crate::handle::SecurityEndpointHandler) selected the configuration of
 /// the session for the name the client asked for. The handshake continues with it, and the
 /// [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) follows once it is complete.
 #[derive(Clone, Debug, PartialEq, Eq)]

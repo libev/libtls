@@ -19,7 +19,7 @@ use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::CertificateDer;
 use rustls::{Connection, HandshakeKind, ProtocolVersion, SupportedCipherSuite};
 
-/// Indicates a completed handshake, with the parameters of the session. Fired right before
+/// Indicates that the handshake is complete, with the parameters of the session. This event is fired right before
 /// [`on_ready`](libev::hooks::ListenerAdapter::on_ready) of the next listeners.
 #[derive(Clone, Debug)]
 pub struct SecurityReadyEvent {
@@ -67,7 +67,7 @@ impl SecurityReadyEvent {
         self.cipher_suite
     }
 
-    /// Returns the group used to agree on the keys, or `None` for a TLS 1.2 session resumed without a key exchange.
+    /// Returns the group of the key exchange, or `None` for a TLS 1.2 session resumed without a key exchange.
     pub fn encrypt_group(&self) -> Option<&'static dyn SupportedKxGroup> {
         self.encrypt_group
     }

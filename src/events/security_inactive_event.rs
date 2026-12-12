@@ -16,7 +16,7 @@
 
 use libev::events::GenericEvent;
 
-/// Indicates that the remote side closed the session cleanly with a `close_notify` alert. The channel is closed after
+/// Indicates that the remote side closed the session with a `close_notify` alert. The channel is closed after
 /// this event.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SecurityInactiveEvent;

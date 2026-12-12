@@ -17,8 +17,8 @@
 use libev::events::GenericEvent;
 use std::io;
 
-/// Indicates a failed handshake. The channel is closed, and [`on_ready`](libev::hooks::ListenerAdapter::on_ready)
-/// never comes.
+/// Indicates that the handshake failed. The channel is closed, and
+/// [`on_ready`](libev::hooks::ListenerAdapter::on_ready) never comes.
 #[derive(Debug)]
 pub struct SecurityInvalidEvent {
     error: io::Error,
@@ -32,7 +32,7 @@ impl SecurityInvalidEvent {
     /// Returns the error that describes the failure: [`TimedOut`](io::ErrorKind::TimedOut) when the handshake took
     /// longer than the [`handshake_timeout`](crate::SecurityManager::handshake_timeout),
     /// [`UnexpectedEof`](io::ErrorKind::UnexpectedEof) when the remote side disconnected, and
-    /// [`InvalidData`](io::ErrorKind::InvalidData) when the remote side broke the protocol.
+    /// [`InvalidData`](io::ErrorKind::InvalidData) when the remote side violated the protocol.
     pub fn error(&self) -> &io::Error {
         &self.error
     }
