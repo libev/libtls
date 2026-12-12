@@ -22,6 +22,7 @@ use libev::hooks::{EventListener, ListenerAdapter};
 use libev_tls::DefaultSecurityManagerBuilder;
 use libev_tls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libev_tls::handle::SecurityHandler;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection};
 use std::error::Error;
@@ -99,7 +100,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     ));
 
     // Only clients that ask for the echo protocol with ALPN are accepted
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(chain, key)?;
     config.alpn_protocols = vec![b"echo".to_vec()];
