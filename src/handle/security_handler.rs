@@ -91,7 +91,7 @@ impl SecurityHandler {
         &self.manager
     }
 
-    fn start_handshake(
+    pub(crate) fn start_handshake(
         &mut self,
         channel: &mut BufferedChannel<BytesMut, BytesMut>,
     ) -> io::Result<()> {
@@ -100,21 +100,9 @@ impl SecurityHandler {
             .engine
             .as_mut()
             .map_err(|error| invalid(error.clone()))?;
-        if !self.manager.handshake_timeout.is_zero() {
-            let (ready, expired) = (Arc::clone(&self.ready), Arc::clone(&self.expired));
-            let thread_channel = channel.thread_channel().clone();
-            let timer = move || {
-                if !ready.load(Ordering::Acquire) {
-                    expired.store(true, Ordering::Release);
-                    thread_channel.close().ok();
-                }
-            };
-            channel
-                .socket_manager()
-                .worker_pool()
-                .provide()
-                .schedule(self.manager.handshake_timeout, timer)?;
-        }
+        let expired = Arc::clone(&self.expired);
+        let expire = move || expired.store(true, Ordering::Release);
+        schedule(channel, &self.manager, &self.ready, expire)?;
         flush(engine, channel)?;
         let early = match engine {
             Connection::Client(client) => client.early_data().is_some(),
@@ -364,6 +352,31 @@ fn flush(
     Ok(())
 }
 
+pub(crate) fn schedule(
+    channel: &mut BufferedChannel<BytesMut, BytesMut>,
+    manager: &SecurityManager,
+    ready: &Arc<AtomicBool>,
+    expire: impl FnOnce() + Send + 'static,
+) -> io::Result<()> {
+    if manager.handshake_timeout.is_zero() {
+        return Ok(());
+    }
+    let ready = Arc::clone(ready);
+    let thread_channel = channel.thread_channel().clone();
+    let timer = move || {
+        if !ready.load(Ordering::Acquire) {
+            expire();
+            thread_channel.close().ok();
+        }
+    };
+    channel
+        .socket_manager()
+        .worker_pool()
+        .provide()
+        .schedule(manager.handshake_timeout, timer)?;
+    Ok(())
+}
+
 fn read_packets(
     engine: &mut Connection,
     mut data: &[u8],
@@ -409,7 +422,7 @@ fn write_text(
     Ok(())
 }
 
-fn invalid(error: rustls::Error) -> io::Error {
+pub(crate) fn invalid(error: rustls::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
@@ -417,6 +430,7 @@ fn invalid(error: rustls::Error) -> io::Error {
 pub(crate) mod tests {
     use super::*;
     use crate::DefaultSecurityManagerBuilder;
+    use crate::events::SecurityLookupEvent;
     use libev::events::GenericEvent;
     use libev::utils::concurrent::ScheduledThreadPoolExecutor;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
@@ -516,6 +530,8 @@ pub(crate) mod tests {
                 Some(key) => format!("{ready} {key:?}"),
                 None => ready,
             }
+        } else if let Some(event) = event.downcast_mut::<SecurityLookupEvent>() {
+            format!("lookup {:?}", event.host())
         } else if event.is::<SecurityInactiveEvent>() {
             "inactive".to_owned()
         } else if let Some(event) = event.downcast_mut::<SecurityInvalidEvent>() {
@@ -533,9 +549,12 @@ pub(crate) mod tests {
         CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
     }
 
-    pub(crate) fn accept_config(issuer: &CertifiedIssuer<'static, KeyPair>) -> Arc<ServerConfig> {
+    pub(crate) fn accept_config(
+        issuer: &CertifiedIssuer<'static, KeyPair>,
+        host: &str,
+    ) -> Arc<ServerConfig> {
         let key = KeyPair::generate().unwrap();
-        let certificate = CertificateParams::new(vec!["localhost".to_owned()])
+        let certificate = CertificateParams::new(vec![host.to_owned()])
             .unwrap()
             .signed_by(&key, issuer)
             .unwrap();
@@ -576,6 +595,7 @@ pub(crate) mod tests {
 
     pub(crate) fn socket_connect_manager(
         issuer: &CertifiedIssuer<'static, KeyPair>,
+        host: &'static str,
         payload: Vec<u8>,
         callback: Sender<String>,
     ) -> SocketManager {
@@ -590,7 +610,7 @@ pub(crate) mod tests {
         let security = DefaultSecurityManagerBuilder::new().build();
         DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
-                let host = ServerName::try_from("localhost").unwrap();
+                let host = ServerName::try_from(host).unwrap();
                 let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
                 SecurityHandler::new(engine, Arc::clone(&security))
             })
@@ -624,9 +644,10 @@ pub(crate) mod tests {
     fn echo() {
         let issuer = issuer();
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(accept_config(&issuer), TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer, "localhost"), TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, "localhost", b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
         assert_eq!(
@@ -650,10 +671,11 @@ pub(crate) mod tests {
     fn echo_large() {
         let issuer = issuer();
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(accept_config(&issuer), TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer, "localhost"), TIMEOUT, sender);
         let payload = (0..1024 * 1024).map(|index| (index % 251) as u8).collect();
         let (sender, client_events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, payload, sender);
+        let client = socket_connect_manager(&issuer, "localhost", payload, sender);
         client.connect(address).unwrap();
 
         assert!(
@@ -669,7 +691,7 @@ pub(crate) mod tests {
     fn early_data() {
         let issuer = issuer();
         let early_config = || {
-            let mut config = Arc::unwrap_or_clone(accept_config(&issuer));
+            let mut config = Arc::unwrap_or_clone(accept_config(&issuer, "localhost"));
             config.max_early_data_size = 1024;
             Arc::new(config)
         };
@@ -737,7 +759,7 @@ pub(crate) mod tests {
     #[test]
     fn secret_key() {
         let issuer = issuer();
-        let config = accept_config(&issuer);
+        let config = accept_config(&issuer, "localhost");
         let security = DefaultSecurityManagerBuilder::new()
             .set_secret_key(b"EXPORTER-Channel-Binding".to_vec(), None, 32)
             .build();
@@ -877,7 +899,7 @@ pub(crate) mod tests {
             .unwrap();
         let address = server.bind("127.0.0.1:0").unwrap();
         let (sender, client_events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, "localhost", b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
         assert!(
@@ -902,9 +924,10 @@ pub(crate) mod tests {
     #[test]
     fn unknown_issuer() {
         let (sender, _server_events) = mpsc::channel();
-        let (_server, address) = socket_accept_manager(accept_config(&issuer()), TIMEOUT, sender);
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer(), "localhost"), TIMEOUT, sender);
         let (sender, client_events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer(), b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer(), "localhost", b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
         assert_eq!(
@@ -916,8 +939,11 @@ pub(crate) mod tests {
     #[test]
     fn handshake_timeout() {
         let (sender, server_events) = mpsc::channel();
-        let (_server, address) =
-            socket_accept_manager(accept_config(&issuer()), Duration::from_millis(100), sender);
+        let (_server, address) = socket_accept_manager(
+            accept_config(&issuer(), "localhost"),
+            Duration::from_millis(100),
+            sender,
+        );
         let _stream = TcpStream::connect(address).unwrap();
 
         assert_eq!(
@@ -991,7 +1017,7 @@ pub(crate) mod tests {
     #[test]
     fn upgrade() {
         let issuer = issuer();
-        let config = accept_config(&issuer);
+        let config = accept_config(&issuer, "localhost");
         let (sender, server_events) = mpsc::channel();
         let security = DefaultSecurityManagerBuilder::new()
             .set_upgrade_enabled(true)

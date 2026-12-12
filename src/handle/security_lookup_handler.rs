@@ -132,7 +132,7 @@ mod tests {
         issuer: &CertifiedIssuer<'static, KeyPair>,
         callback: Sender<String>,
     ) -> (SocketManager, SocketAddr) {
-        let config = accept_config(issuer);
+        let config = accept_config(issuer, "localhost");
         let security = DefaultSecurityManagerBuilder::new().build();
         let manager = DefaultSocketManagerBuilder::new()
             .add_event_listener_provider(move || {
@@ -157,7 +157,7 @@ mod tests {
         let (sender, server_events) = mpsc::channel();
         let (_server, address) = socket_lookup_manager(&issuer, sender);
         let (sender, client_events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, "localhost", b"ping".to_vec(), sender);
         client.connect(address).unwrap();
 
         assert!(
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn plaintext() {
-        let config = accept_config(&issuer());
+        let config = accept_config(&issuer(), "localhost");
         let security = DefaultSecurityManagerBuilder::new().build();
         let (sender, server_events) = mpsc::channel();
         for payload in [&b"plain"[..], b"a"] {
