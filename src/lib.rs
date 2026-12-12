@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-//! A series of tools for libev to assist in SSL & TLS layer.
+//! Utilities for libev to encrypt channels with TLS.
 //!
 //! Use [`SecurityHandler`] to encrypt the channels of a libev [`SocketManager`](libev::SocketManager) with TLS 1.2
-//! or 1.3, on the client or the server side. The handler drives a [`ClientConnection`](rustls::ClientConnection) or a
+//! or 1.3, on the client or the server side. The handler uses a [`ClientConnection`](rustls::ClientConnection) or a
 //! [`ServerConnection`](rustls::ServerConnection) built with rustls, one for every channel. On the client side
 //! [`ConfigVerifierExt`](rustls_platform_verifier::ConfigVerifierExt) verifies the server with the roots of the
-//! operating system:
+//! system:
 //!
 //! ```no_run
 //! use libev::DefaultSocketManagerBuilder;

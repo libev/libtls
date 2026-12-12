@@ -97,7 +97,7 @@ impl DefaultSecurityManagerBuilder {
 
     /// Sets the [`ScheduledThreadPoolExecutor`] that runs the steps of the handshake which might block, like signing
     /// with a key kept in a hardware security module or a key management service. Use a separate pool, not the
-    /// [`worker_pool`](libev::SocketManager::worker_pool), so the channels of the event loop are not blocked meanwhile.
+    /// [`worker_pool`](libev::SocketManager::worker_pool), so the channels of the event loop are not blocked.
     ///
     /// With a key in memory this only makes the handshake slower.
     ///

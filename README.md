@@ -105,24 +105,52 @@ connection for each channel. Creating a connection only fails with an invalid co
 the first channel. The settings of the handler, like the timeout of the handshake, are kept in one `SecurityManager`
 shared by every channel, which you create with `DefaultSecurityManagerBuilder`.
 
-A server with a different `ServerConfig` for every name the client asks for uses `SecurityEndpointHandler` instead. It
-reads the `ClientHello` and asks your `SecurityContextProvider` for the configuration, which can be looked up
-asynchronously, for instance from a database:
+### Choosing the Configuration
+
+A server that hosts more than one name often needs a different `ServerConfig` for each of them, with its own
+certificate, client verifier or application protocols. In that case, use `SecurityEndpointHandler` instead of
+`SecurityHandler`. It reads the `ClientHello` of the client and asks your `SecurityContextProvider` for the
+configuration of the name the client sends.
+
+For instance, a server that keeps the configurations of its tenants in a map:
 
 ```rust
+#[derive(Clone)]
+struct Tenants {
+    contexts: Arc<HashMap<String, Arc<ServerConfig>>>,
+}
+
 impl SecurityContextProvider for Tenants {
     async fn provide(&self, host: Option<&str>) -> io::Result<Arc<ServerConfig>> {
+        // The host is None if the client sent no name
         host.and_then(|host| self.contexts.get(host))
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown host"))
     }
 }
 
-let manager = DefaultSocketManagerBuilder::new()
-    .add_event_listener_provider(move || SecurityEndpointHandler::new(tenants.clone(), Arc::clone(&security)))
-    .add_event_listener_provider(|| HttpServer)
-    .build()?;
+fn main() -> Result<(), Box<dyn Error>> {
+    let tenants = Tenants { contexts: Arc::new(contexts) };
+    let security = DefaultSecurityManagerBuilder::new()
+        .set_handshake_timeout(Duration::from_secs(5))
+        .build();
+
+    let manager = DefaultSocketManagerBuilder::new()
+        // Every channel gets its own handler, the tenants are shared
+        .add_event_listener_provider(move || SecurityEndpointHandler::new(tenants.clone(), Arc::clone(&security)))
+        .add_event_listener_provider(|| HttpServer)
+        .build()?;
+    println!("Server listening on address: {}", manager.bind("0.0.0.0:443")?);
+    Ok(())
+}
 ```
+
+Since `provide` is async, the configuration can also be loaded from a database or another service. It runs on the
+thread of the channel, so a slow lookup should run on another thread and complete a `CompletableFuture` that you await
+in `provide`. The timeout of the handshake applies to the lookup as well, and a lookup that fails or takes too long
+fires a `SecurityInvalidEvent` and closes the channel.
+
+If you only need a different certificate for each name, `ResolvesServerCertUsingSni` of rustls is enough.
 
 ### Using Events
 
@@ -182,8 +210,7 @@ The certificates of the client are available with `SecurityReadyEvent::peer_cert
 
 Other settings you might need:
 
-- `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends, or `SecurityEndpointHandler`
-  to choose the whole configuration
+- `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends
 - `session_storage`, `ticketer` and `resumption` to resume sessions
 - `SecuritySessionFactory` of libtls to resume sessions on every server that shares the same keys
 - `with_crls` to reject revoked certificates

@@ -21,13 +21,13 @@ use libev::hooks::{EventListener, ListenerAdapter};
 use rustls::ContentType;
 use std::io;
 
-/// Handler that accepts TLS and plaintext connections on the same port.
+/// Implementation of [`ListenerAdapter`] which accepts TLS and plaintext connections on the same port.
 ///
 /// The first byte of a connection decides it: a TLS handshake goes to the specified [`SecurityHandler`], and
 /// everything else goes to the next listeners unchanged. A plaintext protocol that starts with `0x16` is taken for TLS.
 ///
-/// The next listeners get [`on_ready`](ListenerAdapter::on_ready) once the first byte arrives, or once the handshake
-/// is complete for TLS, with a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it.
+/// The next listeners get [`on_ready`](ListenerAdapter::on_ready) once the first byte is received, or once the
+/// handshake is complete for TLS, with a [`SecurityReadyEvent`](crate::events::SecurityReadyEvent) right before it.
 #[derive(Debug)]
 pub struct SecurityLookupHandler {
     handler: SecurityHandler,

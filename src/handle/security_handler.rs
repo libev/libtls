@@ -30,10 +30,10 @@ use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Handler that encrypts a channel with TLS 1.2 or 1.3.
+/// Implementation of [`ListenerAdapter`] which encrypts a channel with TLS 1.2 or 1.3.
 ///
 /// Add it with [`add_event_listener_provider`](libev::DefaultSocketManagerBuilder::add_event_listener_provider)
-/// before the listeners of the application, so it sits next to the socket and every channel gets its own session. The
+/// before the listeners of the application, so it is next to the socket and every channel gets its own session. The
 /// next listeners get [`on_ready`](ListenerAdapter::on_ready) once the handshake is complete, with a
 /// [`SecurityReadyEvent`] right before it, and then read and write plaintext. If the handshake fails they get a
 /// [`SecurityInvalidEvent`] instead.
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// [`SecurityShutdownEvent`], unless this side closed the channel first.
 ///
 /// With [`set_upgrade_enabled`](crate::DefaultSecurityManagerBuilder::set_upgrade_enabled) the channel starts in
-/// plaintext, for protocols with STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) right away,
+/// plaintext, for protocols with STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) immediately,
 /// and the handshake starts once one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the
 /// [`SecurityReadyEvent`] fires.
 ///
@@ -68,9 +68,9 @@ pub struct SecurityHandler {
 }
 
 impl SecurityHandler {
-    /// Creates a new handler for the specified engine, with the settings of the specified [`SecurityManager`].
+    /// Creates a new handler for the specified connection, with the settings of the specified [`SecurityManager`].
     ///
-    /// The engine is a [`ClientConnection`](rustls::ClientConnection) or a
+    /// The connection is a [`ClientConnection`](rustls::ClientConnection) or a
     /// [`ServerConnection`](rustls::ServerConnection), which decides the side of the session.
     pub fn new(engine: impl Into<Connection>, manager: Arc<SecurityManager>) -> Self {
         Self {

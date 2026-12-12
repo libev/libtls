@@ -29,12 +29,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::{fmt, future, io};
 
-/// Handler that chooses the configuration of a server session by the name the client asks for.
+/// Implementation of [`ListenerAdapter`] which selects the configuration of a server session by the name the client
+/// asks for.
 ///
 /// It reads the `ClientHello` of the client and asks the specified [`SecurityContextProvider`] for the configuration
-/// of the name sent with SNI. The next listeners get a [`SecurityLookupEvent`] once it is chosen, and everything after
-/// works like a [`SecurityHandler`] with the settings of the specified [`SecurityManager`]. If the provider fails or the
-/// `ClientHello` is invalid, they get a [`SecurityInvalidEvent`] and the channel is closed.
+/// of the name sent with SNI. The next listeners get a [`SecurityLookupEvent`] once it is selected, and everything
+/// after works like a [`SecurityHandler`] with the settings of the specified [`SecurityManager`]. If the provider fails
+/// or the `ClientHello` is invalid, they get a [`SecurityInvalidEvent`] and the channel is closed.
 ///
 /// The [`handshake_timeout`](SecurityManager::handshake_timeout) applies to the lookup and to the handshake after it.
 /// It does not work together with [`set_upgrade_enabled`](crate::DefaultSecurityManagerBuilder::set_upgrade_enabled).

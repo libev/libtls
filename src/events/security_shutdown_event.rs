@@ -18,7 +18,7 @@ use libev::events::GenericEvent;
 use std::io;
 
 /// Indicates that the channel of a completed handshake was disconnected without a `close_notify` alert from the
-/// remote side, so the data received may be truncated. Not fired when this side closed the channel first.
+/// remote side, so the data received may be truncated. This event is not fired if this side closed the channel first.
 #[derive(Debug)]
 pub struct SecurityShutdownEvent {
     error: io::Error,
