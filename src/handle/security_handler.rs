@@ -421,6 +421,7 @@ pub(crate) mod tests {
     use libev::utils::concurrent::ScheduledThreadPoolExecutor;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use rustls::crypto::aws_lc_rs::default_provider;
     use rustls::crypto::aws_lc_rs::sign::any_supported_type;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
@@ -539,7 +540,9 @@ pub(crate) mod tests {
             .signed_by(&key, issuer)
             .unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![certificate.der().clone()], key)
             .unwrap();
@@ -578,7 +581,9 @@ pub(crate) mod tests {
     ) -> SocketManager {
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).unwrap();
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let config = Arc::new(config);
@@ -675,7 +680,9 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).unwrap();
-        let mut config = ClientConfig::builder()
+        let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.enable_early_data = true;
@@ -753,7 +760,9 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).unwrap();
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let config = Arc::new(config);
@@ -835,7 +844,9 @@ pub(crate) mod tests {
             thread: sender,
         };
         let key = CertifiedKey::new(vec![certificate.der().clone()], Arc::new(key));
-        let config = ServerConfig::builder()
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(SingleCertAndKey::from(key)));
         let config = Arc::new(config);
@@ -1000,7 +1011,9 @@ pub(crate) mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(issuer.der().clone()).unwrap();
-        let config = ClientConfig::builder()
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let config = Arc::new(config);

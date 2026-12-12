@@ -24,6 +24,7 @@ use libev::requests::sockactions::SocketAction;
 use libev_tls::DefaultSecurityManagerBuilder;
 use libev_tls::events::{SecurityInvalidEvent, SecurityReadyEvent};
 use libev_tls::handle::SecurityHandler;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use std::error::Error;
@@ -110,7 +111,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Trusts only the certificate of the server. Use the platform verifier to trust the roots of the operating system
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(fs::read(certificate)?))?;
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"echo".to_vec()];

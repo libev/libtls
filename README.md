@@ -79,7 +79,8 @@ Accepting clients with the certificate and the key from PEM files:
 fn main() -> Result<(), Box<dyn Error>> {
     let chain = CertificateDer::pem_file_iter("fullchain.pem")?.collect::<Result<Vec<_>, _>>()?;
     let key = PrivateKeyDer::from_pem_file("privkey.pem")?;
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(chain, key)?;
     let config = Arc::new(config);
@@ -145,8 +146,10 @@ For instance, a server that only accepts clients with a certificate uses `WebPki
 fn main() -> Result<(), Box<dyn Error>> {
     // Only accepts clients with a certificate signed by one of the roots
     // Use allow_unauthenticated to make the certificate optional
-    let verifier = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
-    let config = ServerConfig::builder()
+    let provider = Arc::new(default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider)).build()?;
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
         .with_single_cert(chain, key)?;
     let config = Arc::new(config);
