@@ -14,9 +14,13 @@
  * limitations under the License.
  */
 
+mod security_context_provider;
+mod security_endpoint_handler;
 mod security_handler;
 mod security_lookup_handler;
 
+pub use security_context_provider::SecurityContextProvider;
+pub use security_endpoint_handler::SecurityEndpointHandler;
 pub use security_handler::SecurityHandler;
 #[cfg(test)]
 pub(crate) use security_handler::tests;

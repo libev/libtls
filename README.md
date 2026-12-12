@@ -105,12 +105,33 @@ connection for each channel. Creating a connection only fails with an invalid co
 the first channel. The settings of the handler, like the timeout of the handshake, are kept in one `SecurityManager`
 shared by every channel, which you create with `DefaultSecurityManagerBuilder`.
 
+A server with a different `ServerConfig` for every name the client asks for uses `SecurityEndpointHandler` instead. It
+reads the `ClientHello` and asks your `SecurityContextProvider` for the configuration, which can be looked up
+asynchronously, for instance from a database:
+
+```rust
+impl SecurityContextProvider for Tenants {
+    async fn provide(&self, host: Option<&str>) -> io::Result<Arc<ServerConfig>> {
+        host.and_then(|host| self.contexts.get(host))
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown host"))
+    }
+}
+
+let manager = DefaultSocketManagerBuilder::new()
+    .add_event_listener_provider(move || SecurityEndpointHandler::new(tenants.clone(), Arc::clone(&security)))
+    .add_event_listener_provider(|| HttpServer)
+    .build()?;
+```
+
 ### Using Events
 
 The handler provides a number of events to tell your listeners about the session:
 
 * `SecurityReadyEvent` - Fired once the handshake is complete, with the protocol, cipher suite, key exchange group,
   application protocol, server name and certificates of the remote side
+* `SecurityLookupEvent` - Fired once `SecurityEndpointHandler` chose the configuration, with the name the client asked
+  for
 * `SecurityInvalidEvent` - Fired if the handshake fails or times out, the channel is closed right after
 * `SecurityInactiveEvent` - Fired once the remote side closes the session with a `close_notify` alert
 * `SecurityShutdownEvent` - Fired if the channel disconnects without a `close_notify` alert, so the data might be
@@ -161,7 +182,8 @@ The certificates of the client are available with `SecurityReadyEvent::peer_cert
 
 Other settings you might need:
 
-- `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends
+- `ResolvesServerCertUsingSni` to choose the certificate by the name the client sends, or `SecurityEndpointHandler`
+  to choose the whole configuration
 - `session_storage`, `ticketer` and `resumption` to resume sessions
 - `SecuritySessionFactory` of libtls to resume sessions on every server that shares the same keys
 - `with_crls` to reject revoked certificates

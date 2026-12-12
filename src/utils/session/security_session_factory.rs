@@ -107,7 +107,7 @@ mod tests {
         factory: &SecuritySessionFactory,
         issuer: &CertifiedIssuer<'static, KeyPair>,
     ) -> (SocketManager, SocketAddr) {
-        let mut config = (*accept_config(issuer)).clone();
+        let mut config = (*accept_config(issuer, "localhost")).clone();
         config.ticketer = factory.build();
         config.session_storage = Arc::new(NoServerSessionStorage {});
         let (sender, _events) = mpsc::channel();
@@ -122,7 +122,7 @@ mod tests {
         let (_first, first_address) = socket_factory_manager(&factory, &issuer);
         let (_second, second_address) = socket_factory_manager(&factory, &issuer);
         let (sender, events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, "localhost", b"ping".to_vec(), sender);
 
         assert_eq!(handshake_type(&client, first_address, &events), "Full");
         assert_eq!(handshake_type(&client, second_address, &events), "Resumed");
@@ -143,7 +143,7 @@ mod tests {
             .set_ticket_secrets(vec![TicketSecret::new([7; 16], [8; 32], [9; 32]), previous]);
         let (_third, third_address) = socket_factory_manager(&factory, &issuer);
         let (sender, events) = mpsc::channel();
-        let client = socket_connect_manager(&issuer, b"ping".to_vec(), sender);
+        let client = socket_connect_manager(&issuer, "localhost", b"ping".to_vec(), sender);
 
         assert_eq!(handshake_type(&client, empty_address, &events), "Full");
         assert_eq!(handshake_type(&client, empty_address, &events), "Full");
