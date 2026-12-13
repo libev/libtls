@@ -20,6 +20,7 @@ use crate::events::{
     SecurityUpgradeEvent,
 };
 use bytes::{Bytes, BytesMut};
+use libev::ManagerBase;
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
@@ -370,7 +371,7 @@ pub(crate) fn schedule(
         }
     };
     channel
-        .socket_manager()
+        .manager()
         .worker_pool()
         .provide()
         .schedule(manager.handshake_timeout, timer)?;
