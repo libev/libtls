@@ -16,6 +16,7 @@
 
 use bytes::BytesMut;
 use libev::DefaultSocketManagerBuilder;
+use libev::ManagerBase;
 use libev::entities::channel::concrete::ThreadChannel;
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
