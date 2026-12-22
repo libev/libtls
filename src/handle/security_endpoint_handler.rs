@@ -21,6 +21,7 @@ use crate::handle::{SecurityContextProvider, SecurityHandler};
 use bytes::{Bytes, BytesMut};
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::hooks::{EventListener, ListenerAdapter};
+use libev::utils::FileUpload;
 use libev::utils::concurrent::CompletableFuture;
 use rustls::server::{AcceptedAlert, Acceptor};
 use std::pin::{Pin, pin};
@@ -196,6 +197,17 @@ impl<P: SecurityContextProvider> ListenerAdapter<BytesMut, BytesMut>
     ) -> io::Result<()> {
         match &mut self.handler {
             Some(handler) => handler.write(channel, message).await,
+            None => Err(io::ErrorKind::NotConnected.into()),
+        }
+    }
+
+    async fn write_file(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        file: FileUpload,
+    ) -> io::Result<()> {
+        match &mut self.handler {
+            Some(handler) => handler.write_file(channel, file).await,
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }

@@ -18,6 +18,7 @@ use crate::handle::SecurityHandler;
 use bytes::BytesMut;
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::hooks::{EventListener, ListenerAdapter};
+use libev::utils::FileUpload;
 use rustls::ContentType;
 use std::io;
 
@@ -102,6 +103,17 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityLookupHandler {
             return self.handler.write(channel, message).await;
         }
         channel.write(message)
+    }
+
+    async fn write_file(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        file: FileUpload,
+    ) -> io::Result<()> {
+        if self.encrypted == Some(true) {
+            return self.handler.write_file(channel, file).await;
+        }
+        channel.write_file(file)
     }
 
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
