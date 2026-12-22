@@ -24,6 +24,7 @@ use libev::ManagerBase;
 use libev::entities::channel::middleman::BufferedChannel;
 use libev::events::GenericEvent;
 use libev::hooks::{EventListener, ListenerAdapter};
+use libev::utils::FileUpload;
 use libev::utils::concurrent::CompletableFuture;
 use rustls::Connection;
 use std::io::{self, Read, Write};
@@ -47,6 +48,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// plaintext, for protocols with STARTTLS. The next listeners get [`on_ready`](ListenerAdapter::on_ready) immediately,
 /// and the handshake starts once one of them sends a [`SecurityUpgradeEvent`]. After the handshake only the
 /// [`SecurityReadyEvent`] fires.
+///
+/// Files sent with [`send_files`](BufferedChannel::send_files) can not be encrypted. Once the handshake started they
+/// fail with [`Unsupported`](io::ErrorKind::Unsupported) and the channel is closed, before it they are sent unchanged.
 ///
 /// With 0-RTT the next listeners get [`on_ready`](ListenerAdapter::on_ready) before the handshake is complete, and the
 /// [`SecurityReadyEvent`] after it. A client with [`enable_early_data`](rustls::ClientConfig::enable_early_data) sends
@@ -327,6 +331,17 @@ impl ListenerAdapter<BytesMut, BytesMut> for SecurityHandler {
         write_text(engine, channel, &message)
     }
 
+    async fn write_file(
+        &mut self,
+        channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        file: FileUpload,
+    ) -> io::Result<()> {
+        if self.encrypted {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        channel.write_file(file)
+    }
+
     async fn close(&mut self, channel: &mut BufferedChannel<BytesMut, BytesMut>) -> io::Result<()> {
         self.closed = true;
         if let (true, Ok(engine)) = (self.encrypted, &mut self.engine) {
@@ -433,6 +448,7 @@ pub(crate) mod tests {
     use crate::DefaultSecurityManagerBuilder;
     use crate::events::SecurityLookupEvent;
     use libev::events::GenericEvent;
+    use libev::requests::sockactions::SocketAction;
     use libev::utils::concurrent::ScheduledThreadPoolExecutor;
     use libev::{DefaultSocketManagerBuilder, SocketManager};
     use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
@@ -444,10 +460,13 @@ pub(crate) mod tests {
         ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
         SignatureAlgorithm, SignatureScheme,
     };
+    use std::fs::{self, File};
     use std::net::{SocketAddr, TcpStream};
+    use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread::{self, ThreadId};
     use std::time::Duration;
+    use std::{env, process};
 
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1075,5 +1094,99 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("ready")
         );
+    }
+
+    struct FileHandler {
+        callback: Sender<String>,
+        path: PathBuf,
+    }
+
+    impl EventListener<BytesMut, BytesMut> for FileHandler {}
+
+    impl ListenerAdapter<BytesMut, BytesMut> for FileHandler {
+        async fn on_ready(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+        ) -> io::Result<()> {
+            let file = FileUpload::from_data(File::open(&self.path)?);
+            let success = self.callback.clone();
+            let failure = self.callback.clone();
+            channel.send_files([file]).queue(
+                move |()| {
+                    success.send("file".to_owned()).ok();
+                },
+                move |error| {
+                    failure.send(format!("file {:?}", error.kind())).ok();
+                },
+            )
+        }
+
+        async fn on_message_received(
+            &mut self,
+            _channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            _message: BytesMut,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn write(
+            &mut self,
+            channel: &mut BufferedChannel<BytesMut, BytesMut>,
+            message: BytesMut,
+        ) -> io::Result<()> {
+            channel.write(message)
+        }
+    }
+
+    #[test]
+    fn file() {
+        let path = env::temp_dir().join(format!("libtls-file-{}", process::id()));
+        fs::write(&path, b"ping").unwrap();
+        let issuer = issuer();
+        let (sender, server_events) = mpsc::channel();
+        let (_server, address) =
+            socket_accept_manager(accept_config(&issuer, "localhost"), TIMEOUT, sender);
+
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let config = Arc::new(config);
+        let security = DefaultSecurityManagerBuilder::new().build();
+        let (sender, client_events) = mpsc::channel();
+        let file = path.clone();
+        let client = DefaultSocketManagerBuilder::new()
+            .add_event_listener_provider(move || {
+                let host = ServerName::try_from("localhost").unwrap();
+                let engine = ClientConnection::new(Arc::clone(&config), host).unwrap();
+                SecurityHandler::new(engine, Arc::clone(&security))
+            })
+            .add_event_listener_provider(move || FileHandler {
+                callback: sender.clone(),
+                path: file.clone(),
+            })
+            .build()
+            .unwrap();
+        client.connect(address).unwrap();
+
+        assert_eq!(
+            client_events.recv_timeout(TIMEOUT).unwrap(),
+            "file Unsupported"
+        );
+        assert!(
+            server_events
+                .recv_timeout(TIMEOUT)
+                .unwrap()
+                .starts_with("ready")
+        );
+        assert!(
+            !server_events
+                .recv_timeout(Duration::from_millis(500))
+                .is_ok_and(|event| event.starts_with("invalid"))
+        );
+        fs::remove_file(path).ok();
     }
 }
