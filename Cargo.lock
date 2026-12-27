@@ -390,9 +390,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libev"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bc8d56c7f877c4ead0c6deeb8044fb1a2fcc0126325ed8e0bbff512f40eaf0c"
+checksum = "f8dc1db494518843e4f473f1185e1c91fdbef3cc6c152abb0e8d5d1a88945fc0"
 dependencies = [
  "bytes",
  "futures-core",
